@@ -121,7 +121,7 @@ func sampleLobbies() []playfab.Lobby {
 			CurrentPlayers:   2,
 			MaxPlayers:       4,
 			MembershipLock:   "Unlocked",
-			IsQuestMatch:     true,
+			IsQuestMatch:     false,
 			QuestID:          4223776,
 			QuestHex:         "407320",
 			QuestName:        "终末的幻象",
@@ -142,7 +142,7 @@ func sampleLobbies() []playfab.Lobby {
 			MembershipLock:  "Locked",
 			IsLocked:        true,
 			InProgress:      true,
-			IsQuestMatch:    true,
+			IsQuestMatch:    false,
 			QuestID:         4240148,
 			QuestHex:        "40B314",
 			QuestName:       "任务 #40B314",
@@ -154,6 +154,26 @@ func sampleLobbies() []playfab.Lobby {
 			LeaderName:      "Djeeta",
 			LeaderPlatform:  3,
 			PlatformLabel:   "PS5",
+		},
+		{
+			LobbyID:          "lobby-quest-hidden",
+			SessionID:        "9999888877776666",
+			ConnectionString: "conn-quest-hidden",
+			CurrentPlayers:   1,
+			MaxPlayers:       4,
+			MembershipLock:   "Unlocked",
+			IsQuestMatch:     true,
+			QuestID:          4240148,
+			QuestHex:         "40B314",
+			QuestName:        "隐藏的任务匹配",
+			DifficultyLabel:  "PROUD",
+			Level:            100,
+			Power:            35000,
+			Region:           1,
+			RegionLabel:      "日本",
+			LeaderName:       "Katalina",
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
 		},
 	}
 }
@@ -176,12 +196,18 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	app.SetLobbies(sampleLobbies(), 293)
 
 	if len(app.viewLobbies) != 1 || app.viewLobbies[0].SessionID != "AAAABBBBCCCCDDDD" {
-		t.Fatalf("expected only unlocked lobby by default, got %+v", app.viewLobbies)
+		t.Fatalf("expected only unlocked free lobby by default, got %+v", app.viewLobbies)
 	}
 
 	tester := ui.NewTester(app.View, 1260, 760)
 	if !tester.HasText("联机大厅搜索器") {
 		t.Fatalf("expected header title to render")
+	}
+	if tester.HasText("任务匹配") || tester.HasText("隐藏的任务匹配") {
+		t.Fatalf("expected quest-match category and lobbies to be hidden")
+	}
+	if !tester.HasText("仅自由大厅") {
+		t.Fatalf("expected free-lobby-only pill in filter bar")
 	}
 	if !tester.HasText("进程内直连已就绪") {
 		t.Fatalf("expected ready bridge badge in header")
@@ -209,23 +235,40 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	}
 	select {
 	case target := <-bridge.joinedTarget:
-		if target.SessionID != "AAAABBBBCCCCDDDD" || target.ConnectionString != "conn-open-steam" || target.LobbyID != "lobby-open-steam" || !target.IsQuestMatch {
+		if target.SessionID != "AAAABBBBCCCCDDDD" || target.ConnectionString != "conn-open-steam" || target.LobbyID != "lobby-open-steam" || target.IsQuestMatch {
 			t.Fatalf("bridge joined target = %+v", target)
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatalf("timed out waiting for bridge.JoinLobby")
 	}
 
-	// Toggle off "仅可加入(未锁)" to reveal locked PS5 lobby
+	// Verify quest-match join guard blocks joining even if invoked directly
+	copied = ""
+	ui.NewTester(func(c *ui.Context) {
+		app.joinLobby(c, sampleLobbies()[2])
+	}, 400, 200).Frame()
+	if copied != "" {
+		t.Fatalf("expected quest-match join guard to block copy/join, got copied=%q", copied)
+	}
+	select {
+	case unexpected := <-bridge.joinedTarget:
+		t.Fatalf("expected quest-match lobby join to be blocked, got %+v", unexpected)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Toggle off "仅可加入(未锁)" to reveal locked PS5 free lobby (quest-match remains hidden)
 	if err := tester.Click("仅可加入(未锁)"); err != nil {
 		t.Fatalf("click filter checkbox failed: %v", err)
 	}
 	tester.Frame()
 	if len(app.viewLobbies) != 2 {
-		t.Fatalf("expected 2 lobbies after unlocking filter, got %d", len(app.viewLobbies))
+		t.Fatalf("expected 2 free lobbies after unlocking filter, got %d", len(app.viewLobbies))
 	}
 	if !tester.HasText("Djeeta") {
 		t.Fatalf("expected PS5 host Djeeta to appear")
+	}
+	if tester.HasText("Katalina") || tester.HasText("隐藏的任务匹配") {
+		t.Fatalf("expected quest-match lobby to stay hidden even when unlocked filter is disabled")
 	}
 
 	// Cooldown banner should show and preserve existing lobbies

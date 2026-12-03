@@ -189,6 +189,7 @@ func NewAppState(opts AppOptions) *AppState {
 		settings:       settings,
 		saveSettings:   saveFn,
 		titleID:        titleID,
+		roomMode:       2, // 隐藏任务匹配，仅查询并显示自由大厅
 		platSteam:      true,
 		platPS5:        true,
 		platPS4:        true,
@@ -401,7 +402,7 @@ func (a *AppState) Refresh() {
 	}
 
 	opts := playfab.QueryOptions{
-		RoomMode:       a.roomMode,
+		RoomMode:       2, // 仅拉取自由大厅 (number_key9 eq 0)，隐藏任务匹配分类
 		OnlyUnlocked:   a.onlyUnlocked,
 		OnlyNoPassword: a.onlyNoPassword,
 		HideFull:       a.hideFull,
@@ -456,10 +457,7 @@ func (a *AppState) ApplyFilters() {
 	out := make([]playfab.Lobby, 0, len(a.allLobbies))
 
 	for _, lb := range a.allLobbies {
-		if a.roomMode == 1 && !lb.IsQuestMatch {
-			continue
-		}
-		if a.roomMode == 2 && lb.IsQuestMatch {
+		if lb.IsQuestMatch {
 			continue
 		}
 		if a.onlyUnlocked && (lb.IsLocked || lb.InProgress) {
@@ -717,9 +715,7 @@ func (a *AppState) renderBridgePill(c *ui.Context) {
 
 func (a *AppState) renderFilters(c *ui.Context) {
 	ui.Row(c).Background(ColPanelBg).Padding(8, 18).Gap(14).Wrap().AlignItems(ui.Center).Children(func() {
-		if ui.Segmented(c, &a.roomMode, "全部房间", "任务匹配", "自由大厅").Label("房间类型").Changed() {
-			a.ApplyFilters()
-		}
+		pillScaled(c, "仅自由大厅", ColTypeFreeBg, ColTypeFreeText, a.fontSize(-1))
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "平台:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
@@ -914,6 +910,10 @@ func (a *AppState) copySession(c *ui.Context, lb playfab.Lobby) {
 }
 
 func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
+	if lb.IsQuestMatch {
+		c.Toast("任务匹配房间暂不支持直接加入")
+		return
+	}
 	if lb.SessionID == "" && lb.ConnectionString == "" {
 		c.Toast("该房间没有可用的会话 ID")
 		return
