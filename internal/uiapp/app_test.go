@@ -1,12 +1,36 @@
 package uiapp
 
 import (
+	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 )
+
+type mockBridge struct {
+	mu     sync.Mutex
+	ready  bool
+	joined chan string
+}
+
+func (m *mockBridge) CheckHealth(_ context.Context) (*gamejoin.HealthStatus, error) {
+	return &gamejoin.HealthStatus{OK: true, Ready: m.ready, CbID: 0x151, HasHook: true}, nil
+}
+
+func (m *mockBridge) JoinSession(_ context.Context, sessionID string) error {
+	m.mu.Lock()
+	ch := m.joined
+	m.mu.Unlock()
+	if ch != nil {
+		ch <- sessionID
+	}
+	return nil
+}
 
 func sampleLobbies() []playfab.Lobby {
 	return []playfab.Lobby{
@@ -53,29 +77,55 @@ func sampleLobbies() []playfab.Lobby {
 	}
 }
 
-func TestAppViewFiltersAndCopy(t *testing.T) {
+func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	var copied string
+	bridge := &mockBridge{
+		ready:  true,
+		joined: make(chan string, 1),
+	}
 	app := NewAppState(AppOptions{
+		Bridge: bridge,
 		CopyFn: func(s string) { copied = s },
 	})
+	app.SetBridgeReady(true)
 	app.SetLobbies(sampleLobbies(), 293)
 
 	if len(app.viewLobbies) != 1 || app.viewLobbies[0].SessionID != "AAAABBBBCCCCDDDD" {
 		t.Fatalf("expected only unlocked lobby by default, got %+v", app.viewLobbies)
 	}
 
-	tester := ui.NewTester(app.View, 1220, 760)
+	tester := ui.NewTester(app.View, 1260, 760)
 	if !tester.HasText("联机大厅搜索器") {
 		t.Fatalf("expected header title to render")
+	}
+	if !tester.HasText("进程内直连已就绪") {
+		t.Fatalf("expected ready bridge badge in header")
 	}
 	if !tester.HasText("终末的幻象") {
 		t.Fatalf("expected quest name in table")
 	}
-	if err := tester.Click("复制 ID"); err != nil {
+
+	if err := tester.Click("复制"); err != nil {
 		t.Fatalf("click copy button failed: %v", err)
 	}
 	if copied != "AAAABBBBCCCCDDDD" {
 		t.Fatalf("copied = %q, want AAAABBBBCCCCDDDD", copied)
+	}
+
+	copied = ""
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click join button failed: %v", err)
+	}
+	if copied != "AAAABBBBCCCCDDDD" {
+		t.Fatalf("expected join to copy backup session ID, got %q", copied)
+	}
+	select {
+	case sid := <-bridge.joined:
+		if sid != "AAAABBBBCCCCDDDD" {
+			t.Fatalf("bridge joined = %q, want AAAABBBBCCCCDDDD", sid)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for bridge.JoinSession")
 	}
 
 	// Toggle off "仅可加入(未锁)" to reveal locked PS5 lobby

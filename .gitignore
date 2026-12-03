@@ -1,4 +1,6 @@
 *.exe
+*.exe~
+*.dll
 *.log
 *.tmp
 .DS_Store

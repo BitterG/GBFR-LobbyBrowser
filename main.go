@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 	"gbfr-lobby-browser/internal/steam"
 	"gbfr-lobby-browser/internal/uiapp"
@@ -18,7 +19,16 @@ import (
 
 func main() {
 	probe := flag.Bool("probe", false, "headless probe: fetch live GBFR lobbies and print summary to stdout")
+	bridgeCheck := flag.Bool("bridge-check", false, "check whether the in-process gbfr_join_bridge.dll endpoint is reachable")
 	flag.Parse()
+
+	if *bridgeCheck {
+		if err := runBridgeCheck(); err != nil {
+			fmt.Fprintf(os.Stderr, "bridge check failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	steamClient := steam.NewClient()
 	defer steamClient.Shutdown()
@@ -35,17 +45,20 @@ func main() {
 	mygo.Theme.SetSource(mygo.ThemeDark)
 
 	pfClient := playfab.NewClient(playfab.DefaultTitleID, steamClient)
+	bridgeClient := gamejoin.NewClient("")
 	appState := uiapp.NewAppState(uiapp.AppOptions{
-		Fetcher: pfClient,
-		OpenURL: steam.OpenURL,
+		Fetcher:   pfClient,
+		Bridge:    bridgeClient,
+		FocusGame: gamejoin.FocusGameWindow,
+		OpenURL:   steam.OpenURL,
 	})
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "GBFR 大厅搜索器 — Granblue Fantasy: Relink",
-			Width:           1220,
+			Width:           1260,
 			Height:          760,
-			MinWidth:        940,
+			MinWidth:        980,
 			MinHeight:       560,
 			BackgroundColor: "#0D1726",
 			StateKey:        "gbfr-lobby-browser-main",
@@ -56,7 +69,8 @@ func main() {
 			appState.Shutdown()
 		})
 
-		// Resolve live Title ID in background (falls back to DefaultTitleID 142F31) then fetch lobbies.
+		// Check bridge right away and resolve live Title ID before initial lobby fetch.
+		appState.CheckBridge()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			liveID := playfab.FetchProductionTitleID(ctx)
@@ -72,6 +86,19 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func runBridgeCheck() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	client := gamejoin.NewClient("")
+	st, err := client.CheckHealth(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Bridge reachable at %s: ok=%v ready=%v has_hook=%v cb_id=0x%X\n",
+		client.BaseURL(), st.OK, st.Ready, st.HasHook, st.CbID)
+	return nil
 }
 
 func runProbe(steamClient *steam.Client) error {

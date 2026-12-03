@@ -2,6 +2,7 @@ package uiapp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 )
 
@@ -20,12 +22,20 @@ type LobbyFetcher interface {
 	TitleID() string
 }
 
+// JoinBridge dispatches an in-game join request to the running GBFR companion plugin.
+type JoinBridge interface {
+	CheckHealth(ctx context.Context) (*gamejoin.HealthStatus, error)
+	JoinSession(ctx context.Context, sessionID string) error
+}
+
 // AppOptions configures AppState dependencies and platform hooks.
 type AppOptions struct {
-	Fetcher LobbyFetcher
-	SteamID uint64
-	CopyFn  func(string)
-	OpenURL func(string) error
+	Fetcher   LobbyFetcher
+	Bridge    JoinBridge
+	FocusGame func() bool
+	SteamID   uint64
+	CopyFn    func(string)
+	OpenURL   func(string) error
 }
 
 var regionOptions = []string{
@@ -38,20 +48,25 @@ var regionOptions = []string{
 	"其他",
 }
 
-// AppState holds the UI state and coordinates background PlayFab queries.
+// AppState holds the UI state and coordinates background PlayFab and bridge queries.
 type AppState struct {
-	win     *mygo.Window
-	fetcher LobbyFetcher
-	steamID uint64
-	copyFn  func(string)
-	openURL func(string) error
-	theme   *ui.Theme
+	win       *mygo.Window
+	fetcher   LobbyFetcher
+	bridge    JoinBridge
+	focusGame func() bool
+	steamID   uint64
+	copyFn    func(string)
+	openURL   func(string) error
+	theme     *ui.Theme
 
-	loading      bool
-	errText      string
-	totalMatched int
-	lastUpdated  time.Time
-	titleID      string
+	loading       bool
+	errText       string
+	totalMatched  int
+	lastUpdated   time.Time
+	titleID       string
+	bridgeReady   bool
+	bridgeChecked bool
+	pendingToast  string
 
 	allLobbies  []playfab.Lobby
 	viewLobbies []playfab.Lobby
@@ -88,6 +103,8 @@ func NewAppState(opts AppOptions) *AppState {
 	}
 	a := &AppState{
 		fetcher:        opts.Fetcher,
+		bridge:         opts.Bridge,
+		focusGame:      opts.FocusGame,
 		steamID:        opts.SteamID,
 		copyFn:         copyFn,
 		openURL:        opts.OpenURL,
@@ -141,6 +158,12 @@ func (a *AppState) SetLobbies(lobbies []playfab.Lobby, totalMatched int) {
 	a.ApplyFilters()
 }
 
+// SetBridgeReady updates the cached bridge readiness state (primarily for tests).
+func (a *AppState) SetBridgeReady(ready bool) {
+	a.bridgeChecked = true
+	a.bridgeReady = ready
+}
+
 // StartAutoRefreshLoop runs a background 15s ticker that refreshes when autoRefresh is enabled.
 func (a *AppState) StartAutoRefreshLoop() {
 	go func() {
@@ -171,8 +194,30 @@ func (a *AppState) Shutdown() {
 	}
 }
 
-// Refresh starts an asynchronous PlayFab lobby fetch. Must be called on the main thread.
+// CheckBridge probes the local companion plugin health asynchronously.
+func (a *AppState) CheckBridge() {
+	if a.bridge == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		st, err := a.bridge.CheckHealth(ctx)
+		if a.closed.Load() {
+			return
+		}
+		ready := err == nil && st != nil && st.OK && st.Ready && st.HasHook
+		mygo.RunOnMain(func() {
+			a.bridgeChecked = true
+			a.bridgeReady = ready
+			a.invalidate()
+		})
+	}()
+}
+
+// Refresh starts an asynchronous PlayFab lobby fetch and probes bridge health. Must be called on main thread.
 func (a *AppState) Refresh() {
+	a.CheckBridge()
 	if a.loading || a.fetcher == nil {
 		return
 	}
@@ -266,7 +311,6 @@ func (a *AppState) platformAllowed(p int) bool {
 	case 2:
 		return a.platPS4
 	default:
-		// Keep unknown/Xbox rooms visible unless all 3 platforms are unchecked.
 		return a.platSteam || a.platPS5 || a.platPS4
 	}
 }
@@ -373,6 +417,11 @@ func boolCmp(a, b bool) int {
 func (a *AppState) View(c *ui.Context) {
 	c.SetTheme(a.theme)
 
+	if a.pendingToast != "" {
+		c.Toast(a.pendingToast)
+		a.pendingToast = ""
+	}
+
 	if c.Shortcut(0, ui.KeyF5) {
 		a.Refresh()
 	}
@@ -382,7 +431,6 @@ func (a *AppState) View(c *ui.Context) {
 
 	ui.Column(c).Fill().Background(ColWindowBg).Children(func() {
 		a.renderHeader(c)
-		// Subtle gold hairline separator
 		ui.Box(c).Height(1).Background(ColGoldDim)
 		a.renderFilters(c)
 		ui.Box(c).Height(1).Background(ColBorder)
@@ -402,15 +450,16 @@ func (a *AppState) renderHeader(c *ui.Context) {
 	ui.Row(c).Background(ColHeaderBg).Padding(12, 18).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
 			ui.Text(c, "GRANBLUE FANTASY: Relink").FontSize(11).Bold().TextColor(ColGold)
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "联机大厅搜索器").FontSize(18).Bold().TextColor(ColIvory)
 				a.renderStatusPill(c)
+				a.renderBridgePill(c)
 			})
 		})
 
 		ui.Spacer(c)
 
-		if ui.SearchField(c, &a.searchQuery).Placeholder("搜索任务 / 房主 / 会话ID…").Label("搜索房间").Width(240).Changed() {
+		if ui.SearchField(c, &a.searchQuery).Placeholder("搜索任务 / 房主 / 会话ID…").Label("搜索房间").Width(220).Changed() {
 			a.ApplyFilters()
 		}
 
@@ -450,6 +499,14 @@ func (a *AppState) renderStatusPill(c *ui.Context) {
 		text = fmt.Sprintf("PlayFab %s · 准备就绪", a.titleID)
 	}
 	pill(c, text, bg, fg)
+}
+
+func (a *AppState) renderBridgePill(c *ui.Context) {
+	if a.bridgeReady {
+		pill(c, "进程内直连已就绪", ColOpenBg, ColOpenText)
+		return
+	}
+	pill(c, "未加载进程内插件", ColPanelBg, ColSilver)
 }
 
 func (a *AppState) renderFilters(c *ui.Context) {
@@ -520,14 +577,14 @@ func (a *AppState) renderTable(c *ui.Context) {
 
 	cols := []ui.TableColumn{
 		{Title: "类型", ID: "type", Width: 84, Sortable: true},
-		{Title: "任务 / 房态", ID: "quest", MinWidth: 220, Sortable: true},
-		{Title: "难度 / 战力", ID: "power", Width: 148, Sortable: true},
-		{Title: "人数", ID: "players", Width: 68, Align: ui.Center, Sortable: true},
+		{Title: "任务 / 房态", ID: "quest", MinWidth: 210, Sortable: true},
+		{Title: "难度 / 战力", ID: "power", Width: 146, Sortable: true},
+		{Title: "人数", ID: "players", Width: 64, Align: ui.Center, Sortable: true},
 		{Title: "状态", ID: "status", Width: 96, Sortable: true},
-		{Title: "平台", ID: "platform", Width: 76, Sortable: true},
-		{Title: "房主", ID: "leader", Width: 156, Sortable: true},
-		{Title: "会话 ID", ID: "session", Width: 168},
-		{Title: "操作", ID: "action", Width: 96, Fixed: true, Align: ui.Center},
+		{Title: "平台", ID: "platform", Width: 74, Sortable: true},
+		{Title: "房主", ID: "leader", Width: 148, Sortable: true},
+		{Title: "会话 ID", ID: "session", Width: 160},
+		{Title: "操作", ID: "action", Width: 152, Fixed: true, Align: ui.Center},
 	}
 
 	tbl := ui.Table(c, &a.tableState, cols, len(a.viewLobbies), func(row, col int) {
@@ -581,9 +638,14 @@ func (a *AppState) renderTable(c *ui.Context) {
 		case 7:
 			ui.Text(c, lb.SessionID).SingleLine().FontSize(12).TextColor(ColGoldSoft)
 		case 8:
-			if ui.Button(c.Key("copy-"+lb.LobbyID), "复制 ID").Clicked() {
-				a.copySession(c, lb)
-			}
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				if ui.PrimaryButton(c.Key("join-"+lb.LobbyID), "加入").Clicked() {
+					a.joinLobby(c, lb)
+				}
+				if ui.Button(c.Key("copy-"+lb.LobbyID), "复制").Clicked() {
+					a.copySession(c, lb)
+				}
+			})
 		}
 	}).Grow(1)
 
@@ -591,7 +653,7 @@ func (a *AppState) renderTable(c *ui.Context) {
 		a.ApplyFilters()
 	}
 	if tbl.Submitted() && a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
-		a.copySession(c, a.viewLobbies[a.selectedIdx])
+		a.joinLobby(c, a.viewLobbies[a.selectedIdx])
 	}
 }
 
@@ -613,14 +675,14 @@ func (a *AppState) renderFooter(c *ui.Context) {
 					FontSize(12).TextColor(ColSilver).SingleLine()
 			})
 
-			if ui.PrimaryButton(c, "复制会话 ID").Clicked() {
+			if ui.PrimaryButton(c, "直接加入房间").Clicked() {
+				a.joinLobby(c, lb)
+			}
+			if ui.Button(c, "复制会话 ID").Clicked() {
 				a.copySession(c, lb)
 			}
-			if ui.Button(c, "Steam 唤起加入").Clicked() {
-				a.joinViaSteam(c, lb)
-			}
 		} else {
-			ui.Text(c, "提示：点击「复制 ID」或双击房间行，切回游戏在任务柜台 →「搜索联机队伍」→「输入会话 ID」粘贴即可进房（支持 Steam / PS 跨平台）").
+			ui.Text(c, "提示：在游戏内加载 plugin\\gbfr_join_bridge.dll 后，点击「加入」或双击房间即可直接在游戏进程内进房（未加载时自动复制会话 ID 并切回游戏）").
 				FontSize(12).TextColor(ColSilver).Grow(1)
 		}
 	})
@@ -637,20 +699,58 @@ func (a *AppState) copySession(c *ui.Context, lb playfab.Lobby) {
 	c.Toast("已复制会话 ID: " + lb.SessionID + "（在游戏内任务柜台粘贴加入）")
 }
 
-func (a *AppState) joinViaSteam(c *ui.Context, lb playfab.Lobby) {
-	if lb.SessionID != "" && a.copyFn != nil {
+func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
+	if lb.SessionID == "" {
+		c.Toast("该房间没有可用的会话 ID")
+		return
+	}
+	if a.copyFn != nil {
 		a.copyFn(lb.SessionID)
 	}
-	if lb.LobbyID == "" || a.openURL == nil {
+	if a.bridge == nil {
 		c.Toast("已复制会话 ID: " + lb.SessionID)
 		return
 	}
-	uri := "steam://run/881020//+connect_lobby%20" + lb.LobbyID
-	if err := a.openURL(uri); err != nil {
-		c.Toast("已复制会话 ID: " + lb.SessionID + "（Steam 唤起失败: " + err.Error() + "）")
-		return
-	}
-	c.Toast("已触发 Steam 加入并同时复制会话 ID: " + lb.SessionID)
+
+	sid := lb.SessionID
+	c.Toast("正在请求游戏内加入 " + sid + "…")
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := a.bridge.JoinSession(ctx, sid)
+		if a.closed.Load() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			a.bridgeChecked = true
+			if err == nil {
+				a.bridgeReady = true
+				if a.focusGame != nil {
+					a.focusGame()
+				}
+				a.pendingToast = "已发送进程内加入请求 (" + sid + ")"
+				a.invalidate()
+				return
+			}
+			if errors.Is(err, gamejoin.ErrBridgeUnavailable) {
+				a.bridgeReady = false
+				if a.focusGame != nil && a.focusGame() {
+					a.pendingToast = "未检测到游戏内插件，已复制会话 ID (" + sid + ") 并切回游戏"
+				} else if a.openURL != nil {
+					uri := "steam://run/881020//+connect_lobby%20" + sid
+					_ = a.openURL(uri)
+					a.pendingToast = "游戏未运行，已复制会话 ID (" + sid + ") 并尝试通过 Steam 启动"
+				} else {
+					a.pendingToast = "未检测到游戏内插件，已复制会话 ID: " + sid
+				}
+				a.invalidate()
+				return
+			}
+			a.pendingToast = "进程内加入失败（已复制会话 ID 备用）: " + err.Error()
+			a.invalidate()
+		})
+	}()
 }
 
 func pill(c *ui.Context, text string, bg, fg ui.Color) {
