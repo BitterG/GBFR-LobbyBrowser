@@ -1,10 +1,16 @@
 package playfab
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -66,5 +72,115 @@ func TestParseRawLobby(t *testing.T) {
 	}
 	if _, err := json.Marshal(lb); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type fakeTicketProvider struct{}
+
+func (fakeTicketProvider) GetAuthSessionTicket() (string, error) { return "DEADBEEF", nil }
+
+func TestBuildFilter(t *testing.T) {
+	got := BuildFilter(QueryOptions{
+		RoomMode:       0,
+		OnlyUnlocked:   true,
+		OnlyNoPassword: true,
+		HideFull:       true,
+	})
+	want := "lobby/membershipLock eq 'Unlocked' and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555'"
+	if got != want {
+		t.Fatalf("BuildFilter(mode=0) = %q, want %q", got, want)
+	}
+
+	gotQuest := BuildFilter(QueryOptions{
+		RoomMode:       1,
+		OnlyUnlocked:   true,
+		OnlyNoPassword: true,
+		HideFull:       true,
+	})
+	wantQuest := "lobby/membershipLock eq 'Unlocked' and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555' and number_key9 eq 1 and number_key22 eq 0"
+	if gotQuest != wantQuest {
+		t.Fatalf("BuildFilter(mode=1) = %q, want %q", gotQuest, wantQuest)
+	}
+
+	gotFree := BuildFilter(QueryOptions{RoomMode: 2})
+	if gotFree != "number_key9 eq 0" {
+		t.Fatalf("BuildFilter(mode=2) = %q, want number_key9 eq 0", gotFree)
+	}
+}
+
+func TestFetchLobbiesSingleCallAndRateLimit(t *testing.T) {
+	var findCalls atomic.Int32
+	var return429 atomic.Bool
+	var capturedFilter, capturedOrder string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/Client/LoginWithSteam":
+			_, _ = w.Write([]byte(`{"data":{"EntityToken":{"EntityToken":"tok123","TokenExpiration":"2099-01-01T00:00:00Z"}}}`))
+		case "/Lobby/FindLobbies":
+			findCalls.Add(1)
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if f, ok := body["Filter"].(string); ok {
+				capturedFilter = f
+			}
+			if o, ok := body["OrderBy"].(string); ok {
+				capturedOrder = o
+			}
+			if return429.Load() {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"code":429,"retryAfterSeconds":42,"errorMessage":"throttled"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"Lobbies":[{"LobbyId":"L1","MaxPlayers":4,"CurrentPlayers":2,"MembershipLock":"Unlocked","SearchData":{"string_key2":"ABCD1234EFGH5678","string_key3":"5555555555","number_key9":"1","number_key12":"4223776"}}],"Pagination":{"TotalMatchedLobbyCount":1}}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient("142F31", fakeTicketProvider{})
+	c.baseURLOverride = srv.URL
+
+	res, err := c.FetchLobbies(context.Background(), QueryOptions{OnlyUnlocked: true, OnlyNoPassword: true, HideFull: true})
+	if err != nil {
+		t.Fatalf("FetchLobbies failed: %v", err)
+	}
+	if findCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 FindLobbies call, got %d", findCalls.Load())
+	}
+	if capturedOrder != "lobby/memberCount desc" {
+		t.Fatalf("OrderBy = %q", capturedOrder)
+	}
+	if capturedFilter == "" || len(res.Lobbies) != 1 || res.Lobbies[0].SessionID != "ABCD1234EFGH5678" {
+		t.Fatalf("unexpected filter/result: %q / %+v", capturedFilter, res)
+	}
+
+	// Simulate clearing pacing guard and receiving HTTP 429
+	c.mu.Lock()
+	c.lastFindAt = time.Time{}
+	c.mu.Unlock()
+	return429.Store(true)
+
+	_, err = c.FetchLobbies(context.Background(), QueryOptions{})
+	var rl *RateLimitError
+	if !errors.As(err, &rl) {
+		t.Fatalf("expected *RateLimitError, got %v", err)
+	}
+	if rl.RetryAfter != 42*time.Second {
+		t.Fatalf("RetryAfter = %v, want 42s", rl.RetryAfter)
+	}
+	if c.CooldownRemaining() <= 35*time.Second {
+		t.Fatalf("expected CooldownRemaining > 35s, got %v", c.CooldownRemaining())
+	}
+
+	// Subsequent call must be blocked locally without hitting HTTP server
+	callsBefore := findCalls.Load()
+	_, err = c.FetchLobbies(context.Background(), QueryOptions{})
+	if !errors.As(err, &rl) {
+		t.Fatalf("expected local *RateLimitError during cooldown, got %v", err)
+	}
+	if findCalls.Load() != callsBefore {
+		t.Fatalf("expected zero HTTP calls during cooldown, got %d -> %d", callsBefore, findCalls.Load())
 	}
 }

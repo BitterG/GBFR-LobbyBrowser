@@ -67,14 +67,69 @@ type SearchResult struct {
 	FetchedAt    time.Time
 }
 
+// QueryOptions controls server-side OData filtering for FindLobbies so a single
+// API call fetches the most relevant rooms instead of hitting rate limits.
+type QueryOptions struct {
+	RoomMode       int  // 0=all, 1=quest match (number_key9 eq 1), 2=free lobby (number_key9 eq 0)
+	OnlyUnlocked   bool // lobby/membershipLock eq 'Unlocked' (plus number_key22 eq 0 when RoomMode == 1)
+	OnlyNoPassword bool // string_key3 eq '5555555555'
+	HideFull       bool // lobby/memberCountRemaining gt 0
+}
+
+// BuildFilter builds a PlayFab FindLobbies OData filter string from opts.
+func BuildFilter(opts QueryOptions) string {
+	var parts []string
+	if opts.OnlyUnlocked {
+		parts = append(parts, "lobby/membershipLock eq 'Unlocked'")
+	}
+	if opts.HideFull {
+		parts = append(parts, "lobby/memberCountRemaining gt 0")
+	}
+	if opts.OnlyNoPassword {
+		parts = append(parts, "string_key3 eq '5555555555'")
+	}
+	switch opts.RoomMode {
+	case 1:
+		parts = append(parts, "number_key9 eq 1")
+		if opts.OnlyUnlocked {
+			parts = append(parts, "number_key22 eq 0")
+		}
+	case 2:
+		parts = append(parts, "number_key9 eq 0")
+	}
+	return strings.Join(parts, " and ")
+}
+
+// RateLimitError reports PlayFab HTTP 429 throttling or local request pacing cooldown.
+type RateLimitError struct {
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	sec := int((e.RetryAfter + time.Second - 1) / time.Second)
+	if sec < 1 {
+		sec = 1
+	}
+	if e.Message != "" {
+		return fmt.Sprintf("%s（请等待 %d 秒）", e.Message, sec)
+	}
+	return fmt.Sprintf("PlayFab 请求过于频繁，请等待 %d 秒", sec)
+}
+
+const minFindInterval = 3 * time.Second
+
 // Client authenticates with PlayFab via Steam ticket and queries live GBFR lobbies.
 type Client struct {
-	mu          sync.Mutex
-	titleID     string
-	httpClient  *http.Client
-	tickets     TicketProvider
-	entityToken string
-	tokenExp    time.Time
+	mu              sync.Mutex
+	titleID         string
+	baseURLOverride string
+	httpClient      *http.Client
+	tickets         TicketProvider
+	entityToken     string
+	tokenExp        time.Time
+	cooldownUntil   time.Time
+	lastFindAt      time.Time
 }
 
 // NewClient creates a PlayFab client targeting the given Title ID (or DefaultTitleID if empty).
@@ -116,10 +171,31 @@ func (c *Client) SetTitleID(id string) {
 	}
 }
 
+// CooldownRemaining returns the remaining wait duration if PlayFab throttling or local pacing is active.
+func (c *Client) CooldownRemaining() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	var rem time.Duration
+	if d := c.cooldownUntil.Sub(now); d > rem {
+		rem = d
+	}
+	if !c.lastFindAt.IsZero() {
+		if d := c.lastFindAt.Add(minFindInterval).Sub(now); d > rem {
+			rem = d
+		}
+	}
+	return rem
+}
+
 func (c *Client) baseURL() string {
 	c.mu.Lock()
+	ovr := c.baseURLOverride
 	id := strings.ToLower(c.titleID)
 	c.mu.Unlock()
+	if ovr != "" {
+		return strings.TrimRight(ovr, "/")
+	}
 	return fmt.Sprintf("https://%s.playfabapi.com", id)
 }
 
@@ -130,6 +206,33 @@ type httpStatusError struct {
 
 func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("PlayFab HTTP %d: %s", e.Code, e.Body)
+}
+
+func parseRateLimit(resp *http.Response, raw []byte) *RateLimitError {
+	var body struct {
+		RetryAfterSeconds int    `json:"retryAfterSeconds"`
+		ErrorMessage      string `json:"errorMessage"`
+	}
+	_ = json.Unmarshal(raw, &body)
+	sec := body.RetryAfterSeconds
+	if sec <= 0 && resp != nil {
+		if h := strings.TrimSpace(resp.Header.Get("Retry-After")); h != "" {
+			if n, err := strconv.Atoi(h); err == nil {
+				sec = n
+			}
+		}
+	}
+	if sec < 5 {
+		sec = 5
+	}
+	msg := "PlayFab API 频率限制"
+	if body.ErrorMessage != "" {
+		msg = "PlayFab API 频率限制: " + body.ErrorMessage
+	}
+	return &RateLimitError{
+		RetryAfter: time.Duration(sec) * time.Second,
+		Message:    msg,
+	}
 }
 
 func (c *Client) postJSON(ctx context.Context, path string, body any, token string) ([]byte, error) {
@@ -172,6 +275,10 @@ func (c *Client) postJSON(ctx context.Context, path string, body any, token stri
 		if readErr != nil {
 			lastErr = readErr
 			continue
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			// Never retry HTTP 429 automatically; record cooldown and fail fast.
+			return nil, parseRateLimit(resp, raw)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			// Do not retry 4xx client errors.
@@ -386,14 +493,15 @@ func ParseRawLobby(raw rawLobby) Lobby {
 	}
 }
 
-func (c *Client) findOne(ctx context.Context, token, filter, contToken string) (*findLobbiesResp, error) {
-	pag := map[string]any{"PageSizeRequested": 50}
-	if contToken != "" {
-		pag["ContinuationToken"] = contToken
+func (c *Client) findOne(ctx context.Context, token, filter, orderBy string) (*findLobbiesResp, error) {
+	body := map[string]any{
+		"Pagination": map[string]any{"PageSizeRequested": 50},
 	}
-	body := map[string]any{"Pagination": pag}
 	if filter != "" {
 		body["Filter"] = filter
+	}
+	if orderBy != "" {
+		body["OrderBy"] = orderBy
 	}
 
 	raw, err := c.postJSON(ctx, "/Lobby/FindLobbies", body, token)
@@ -417,99 +525,74 @@ func (c *Client) findOne(ctx context.Context, token, filter, contToken string) (
 	return &parsed, nil
 }
 
-// FetchLobbies runs targeted PlayFab FindLobbies queries and merges unique lobbies.
-func (c *Client) FetchLobbies(ctx context.Context) (*SearchResult, error) {
+// FetchLobbies executes a single server-filtered PlayFab FindLobbies query
+// while respecting PlayFab 429 cooldowns and a 3-second local pacing guard.
+func (c *Client) FetchLobbies(ctx context.Context, opts QueryOptions) (*SearchResult, error) {
+	c.mu.Lock()
+	now := time.Now()
+	if rem := c.cooldownUntil.Sub(now); rem > 0 {
+		c.mu.Unlock()
+		return nil, &RateLimitError{RetryAfter: rem, Message: "PlayFab 限流冷却中"}
+	}
+	if !c.lastFindAt.IsZero() {
+		if rem := c.lastFindAt.Add(minFindInterval).Sub(now); rem > 0 {
+			c.mu.Unlock()
+			return nil, &RateLimitError{RetryAfter: rem, Message: "刷新过快，请稍候"}
+		}
+	}
+	c.lastFindAt = now
+	c.mu.Unlock()
+
 	token, err := c.Login(ctx, false)
 	if err != nil {
+		if rl, ok := err.(*RateLimitError); ok {
+			c.mu.Lock()
+			c.cooldownUntil = time.Now().Add(rl.RetryAfter)
+			c.mu.Unlock()
+		}
 		return nil, err
 	}
 
-	filters := []string{
-		"",
-		"number_key9 eq 0",
-		"number_key9 eq 1 and string_key3 eq '5555555555' and number_key22 eq 0",
-		"number_key9 eq 1 and string_key3 eq '5555555555' and number_key22 eq 1",
-	}
-
-	type queryOutcome struct {
-		idx  int
-		resp *findLobbiesResp
-		err  error
-	}
-
-	ch := make(chan queryOutcome, len(filters))
-	var wg sync.WaitGroup
-	for i, f := range filters {
-		wg.Add(1)
-		go func(idx int, flt string) {
-			defer wg.Done()
-			resp, qerr := c.findOne(ctx, token, flt, "")
-			ch <- queryOutcome{idx: idx, resp: resp, err: qerr}
-		}(i, f)
-	}
-	wg.Wait()
-	close(ch)
-
-	outcomes := make([]queryOutcome, len(filters))
-	var firstErr error
-	successCount := 0
-	for o := range ch {
-		outcomes[o.idx] = o
-		if o.err != nil {
-			if firstErr == nil {
-				firstErr = o.err
+	filter := BuildFilter(opts)
+	orderBy := "lobby/memberCount desc"
+	resp, err := c.findOne(ctx, token, filter, orderBy)
+	if err != nil {
+		if rl, ok := err.(*RateLimitError); ok {
+			c.mu.Lock()
+			c.cooldownUntil = time.Now().Add(rl.RetryAfter)
+			c.mu.Unlock()
+			return nil, err
+		}
+		// Fallback once without OData filter/order only if PlayFab rejects the query syntax (HTTP 400).
+		if se, ok := err.(*httpStatusError); ok && se.Code == http.StatusBadRequest && (filter != "" || orderBy != "") {
+			resp, err = c.findOne(ctx, token, "", "")
+			if rl, ok := err.(*RateLimitError); ok {
+				c.mu.Lock()
+				c.cooldownUntil = time.Now().Add(rl.RetryAfter)
+				c.mu.Unlock()
 			}
-		} else {
-			successCount++
 		}
-	}
-	if successCount == 0 && firstErr != nil {
-		return nil, firstErr
-	}
-
-	seen := make(map[string]struct{}, 200)
-	lobbies := make([]Lobby, 0, 200)
-	totalMatched := 0
-
-	addBatch := func(r *findLobbiesResp) {
-		if r == nil {
-			return
-		}
-		if r.Data.Pagination.TotalMatchedLobbyCount > totalMatched {
-			totalMatched = r.Data.Pagination.TotalMatchedLobbyCount
-		}
-		for _, rl := range r.Data.Lobbies {
-			if rl.LobbyID == "" {
-				continue
-			}
-			if _, ok := seen[rl.LobbyID]; ok {
-				continue
-			}
-			seen[rl.LobbyID] = struct{}{}
-			lobbies = append(lobbies, ParseRawLobby(rl))
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	for i, o := range outcomes {
-		if o.err != nil || o.resp == nil {
+	seen := make(map[string]struct{}, len(resp.Data.Lobbies))
+	lobbies := make([]Lobby, 0, len(resp.Data.Lobbies))
+	for _, rl := range resp.Data.Lobbies {
+		if rl.LobbyID == "" {
 			continue
 		}
-		addBatch(o.resp)
-		// Follow continuation token up to 2 extra pages if PlayFab provides one.
-		ct := o.resp.Data.Pagination.ContinuationToken
-		for page := 0; page < 2 && ct != ""; page++ {
-			nextResp, nerr := c.findOne(ctx, token, filters[i], ct)
-			if nerr != nil || nextResp == nil {
-				break
-			}
-			addBatch(nextResp)
-			ct = nextResp.Data.Pagination.ContinuationToken
+		if _, ok := seen[rl.LobbyID]; ok {
+			continue
 		}
+		seen[rl.LobbyID] = struct{}{}
+		lobbies = append(lobbies, ParseRawLobby(rl))
 	}
 
 	return &SearchResult{
 		Lobbies:      lobbies,
-		TotalMatched: totalMatched,
+		TotalMatched: resp.Data.Pagination.TotalMatchedLobbyCount,
 		FetchedAt:    time.Now(),
 	}, nil
 }

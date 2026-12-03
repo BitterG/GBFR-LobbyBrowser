@@ -114,7 +114,11 @@ func runProbe(steamClient *steam.Client) error {
 	fmt.Printf("Production PlayfabTitleId=%s\n", titleID)
 
 	pf := playfab.NewClient(titleID, steamClient)
-	res, err := pf.FetchLobbies(ctx)
+	res, err := pf.FetchLobbies(ctx, playfab.QueryOptions{
+		OnlyUnlocked:   true,
+		OnlyNoPassword: true,
+		HideFull:       true,
+	})
 	if err != nil {
 		return fmt.Errorf("FetchLobbies failed: %w", err)
 	}

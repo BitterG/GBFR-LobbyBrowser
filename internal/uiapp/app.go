@@ -18,7 +18,8 @@ import (
 
 // LobbyFetcher retrieves live GBFR lobbies and exposes the active PlayFab Title ID.
 type LobbyFetcher interface {
-	FetchLobbies(ctx context.Context) (*playfab.SearchResult, error)
+	FetchLobbies(ctx context.Context, opts playfab.QueryOptions) (*playfab.SearchResult, error)
+	CooldownRemaining() time.Duration
 	TitleID() string
 }
 
@@ -64,6 +65,7 @@ type AppState struct {
 	totalMatched  int
 	lastUpdated   time.Time
 	titleID       string
+	cooldownUntil time.Time
 	bridgeReady   bool
 	bridgeChecked bool
 	pendingToast  string
@@ -164,11 +166,35 @@ func (a *AppState) SetBridgeReady(ready bool) {
 	a.bridgeReady = ready
 }
 
-// StartAutoRefreshLoop runs a background 15s ticker that refreshes when autoRefresh is enabled.
+// SetCooldown sets a rate-limit cooldown deadline (primarily for tests).
+func (a *AppState) SetCooldown(d time.Duration) {
+	if d <= 0 {
+		a.cooldownUntil = time.Time{}
+		return
+	}
+	a.cooldownUntil = time.Now().Add(d)
+}
+
+func (a *AppState) cooldownSeconds() int {
+	rem := time.Until(a.cooldownUntil)
+	if a.fetcher != nil {
+		if fRem := a.fetcher.CooldownRemaining(); fRem > rem {
+			rem = fRem
+		}
+	}
+	if rem <= 0 {
+		return 0
+	}
+	return int((rem + time.Second - 1) / time.Second)
+}
+
+// StartAutoRefreshLoop runs a background 1s countdown / 30s auto-refresh loop.
 func (a *AppState) StartAutoRefreshLoop() {
 	go func() {
-		ticker := time.NewTicker(15 * time.Second)
+		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
+		ticks := 0
+		wasCooling := false
 		for {
 			select {
 			case <-a.stopAuto:
@@ -177,8 +203,18 @@ func (a *AppState) StartAutoRefreshLoop() {
 				if a.closed.Load() {
 					return
 				}
+				ticks++
+				runRefresh := ticks >= 30
+				if runRefresh {
+					ticks = 0
+				}
 				mygo.RunOnMain(func() {
-					if a.autoRefresh && !a.loading {
+					cd := a.cooldownSeconds()
+					if cd > 0 || wasCooling {
+						wasCooling = cd > 0
+						a.invalidate()
+					}
+					if runRefresh && a.autoRefresh && !a.loading && cd == 0 {
 						a.Refresh()
 					}
 				})
@@ -221,6 +257,19 @@ func (a *AppState) Refresh() {
 	if a.loading || a.fetcher == nil {
 		return
 	}
+	if cd := a.cooldownSeconds(); cd > 0 {
+		a.pendingToast = fmt.Sprintf("PlayFab 限流冷却中，请等待 %d 秒后再刷新", cd)
+		a.invalidate()
+		return
+	}
+
+	opts := playfab.QueryOptions{
+		RoomMode:       a.roomMode,
+		OnlyUnlocked:   a.onlyUnlocked,
+		OnlyNoPassword: a.onlyNoPassword,
+		HideFull:       a.hideFull,
+	}
+
 	a.loading = true
 	a.errText = ""
 	a.invalidate()
@@ -228,7 +277,7 @@ func (a *AppState) Refresh() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		res, err := a.fetcher.FetchLobbies(ctx)
+		res, err := a.fetcher.FetchLobbies(ctx, opts)
 		if a.closed.Load() {
 			return
 		}
@@ -236,11 +285,20 @@ func (a *AppState) Refresh() {
 			a.loading = false
 			a.titleID = a.fetcher.TitleID()
 			if err != nil {
+				var rl *playfab.RateLimitError
+				if errors.As(err, &rl) {
+					a.cooldownUntil = time.Now().Add(rl.RetryAfter)
+					a.errText = ""
+					a.pendingToast = fmt.Sprintf("PlayFab 频率限制冷却中，请等待 %d 秒后再刷新", a.cooldownSeconds())
+					a.invalidate()
+					return
+				}
 				a.errText = err.Error()
 				a.invalidate()
 				return
 			}
 			a.errText = ""
+			a.cooldownUntil = time.Time{}
 			a.allLobbies = res.Lobbies
 			a.totalMatched = res.TotalMatched
 			a.lastUpdated = res.FetchedAt
@@ -435,7 +493,9 @@ func (a *AppState) View(c *ui.Context) {
 		a.renderFilters(c)
 		ui.Box(c).Height(1).Background(ColBorder)
 
-		if a.errText != "" {
+		if cd := a.cooldownSeconds(); cd > 0 {
+			a.renderCooldownBanner(c, cd)
+		} else if a.errText != "" {
 			a.renderErrorBanner(c)
 		}
 
@@ -463,17 +523,20 @@ func (a *AppState) renderHeader(c *ui.Context) {
 			a.ApplyFilters()
 		}
 
-		ui.Checkbox(c, &a.autoRefresh, "自动刷新 15s")
+		ui.Checkbox(c, &a.autoRefresh, "自动刷新 30s")
 
 		if a.loading {
 			ui.Spinner(c).Label("正在刷新")
 		}
 
+		cd := a.cooldownSeconds()
 		btnLabel := "刷新 (F5)"
 		if a.loading {
 			btnLabel = "查询中…"
+		} else if cd > 0 {
+			btnLabel = fmt.Sprintf("冷却 %ds", cd)
 		}
-		if ui.PrimaryButton(c, btnLabel).Disabled(a.loading).Clicked() {
+		if ui.PrimaryButton(c, btnLabel).Disabled(a.loading || cd > 0).Clicked() {
 			a.Refresh()
 		}
 	})
@@ -546,6 +609,13 @@ func (a *AppState) renderFilters(c *ui.Context) {
 				a.ApplyFilters()
 			}
 		})
+	})
+}
+
+func (a *AppState) renderCooldownBanner(c *ui.Context, sec int) {
+	ui.Row(c).Background(ColPassBg).Border(1, ColGoldDim).Padding(8, 16).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Textf(c, "PlayFab 频率限制冷却中，请等待 %d 秒后再刷新（已保留当前列表，可继续直接加入；单次刷新已优化为 1 次请求）", sec).
+			FontSize(12).TextColor(ColPassText).Grow(1)
 	})
 }
 

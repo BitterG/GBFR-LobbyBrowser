@@ -139,4 +139,14 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	if !tester.HasText("Djeeta") {
 		t.Fatalf("expected PS5 host Djeeta to appear")
 	}
+
+	// Cooldown banner should show and preserve existing lobbies
+	app.SetCooldown(25 * time.Second)
+	tester.Frame()
+	if !tester.HasText("频率限制冷却中") {
+		t.Fatalf("expected cooldown banner to render")
+	}
+	if !tester.HasText("终末的幻象") {
+		t.Fatalf("expected existing lobby rows to stay visible during cooldown")
+	}
 }
