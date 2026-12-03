@@ -29,6 +29,45 @@ using JoinCallbackFn = void(__fastcall*)(void*, const GameRichPresenceJoinReques
 
 constexpr uint32_t kJoinCallbackID = 0x151;
 constexpr uint16_t kBridgePort = 28810;
+constexpr DWORD kErrDeviceNotConnected = 1167;
+
+// Real System32\xinput9_1_0.dll forwarding state
+using FnXInputGetState = DWORD(WINAPI*)(DWORD, void*);
+using FnXInputSetState = DWORD(WINAPI*)(DWORD, void*);
+using FnXInputGetCapabilities = DWORD(WINAPI*)(DWORD, DWORD, void*);
+using FnXInputGetDSoundGuids = DWORD(WINAPI*)(DWORD, void*, void*);
+
+INIT_ONCE g_xinputOnce = INIT_ONCE_STATIC_INIT;
+HMODULE g_realXInput = nullptr;
+FnXInputGetState g_realGetState = nullptr;
+FnXInputSetState g_realSetState = nullptr;
+FnXInputGetCapabilities g_realGetCapabilities = nullptr;
+FnXInputGetDSoundGuids g_realGetDSoundGuids = nullptr;
+
+BOOL CALLBACK InitRealXInput(PINIT_ONCE, PVOID, PVOID*) {
+    wchar_t sysDir[MAX_PATH]{};
+    UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH - 20) {
+        return TRUE;
+    }
+    std::wstring path(sysDir);
+    if (!path.empty() && path.back() != L'\\') {
+        path.push_back(L'\\');
+    }
+    path += L"xinput9_1_0.dll";
+    g_realXInput = LoadLibraryW(path.c_str());
+    if (g_realXInput) {
+        g_realGetState = reinterpret_cast<FnXInputGetState>(reinterpret_cast<void*>(GetProcAddress(g_realXInput, "XInputGetState")));
+        g_realSetState = reinterpret_cast<FnXInputSetState>(reinterpret_cast<void*>(GetProcAddress(g_realXInput, "XInputSetState")));
+        g_realGetCapabilities = reinterpret_cast<FnXInputGetCapabilities>(reinterpret_cast<void*>(GetProcAddress(g_realXInput, "XInputGetCapabilities")));
+        g_realGetDSoundGuids = reinterpret_cast<FnXInputGetDSoundGuids>(reinterpret_cast<void*>(GetProcAddress(g_realXInput, "XInputGetDSoundAudioDeviceGuids")));
+    }
+    return TRUE;
+}
+
+void EnsureRealXInput() {
+    InitOnceExecuteOnce(&g_xinputOnce, InitRealXInput, nullptr, nullptr);
+}
 
 void** g_iatRunCallbacks = nullptr;
 RunCallbacksFn g_origRunCallbacks = nullptr;
@@ -80,7 +119,6 @@ bool ResolveTargets() {
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
 
-    // 1. Locate SteamAPI_RunCallbacks IAT slot
     const auto& impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (impDir.VirtualAddress == 0) return false;
 
@@ -104,7 +142,6 @@ bool ResolveTargets() {
     }
     if (!iatSlot) return false;
 
-    // 2. Locate g_joinCallbackObjPtr in .text near RegisterCallback(..., 0x151)
     const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
     const IMAGE_SECTION_HEADER* textSec = nullptr;
     for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
@@ -206,8 +243,20 @@ void __cdecl HookedRunCallbacks() {
     }
 }
 
-bool InstallIATHook() {
-    if (!g_iatRunCallbacks) return false;
+bool TryInstallIATHook() {
+    if (g_hasHook.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (!g_iatRunCallbacks && !ResolveTargets()) {
+        return false;
+    }
+    if (!IsReadableRange(g_iatRunCallbacks, sizeof(void*)) || *g_iatRunCallbacks == nullptr) {
+        return false;
+    }
+    if (*g_iatRunCallbacks == reinterpret_cast<void*>(&HookedRunCallbacks)) {
+        g_hasHook.store(true, std::memory_order_release);
+        return true;
+    }
     DWORD oldProt = 0;
     if (!VirtualProtect(g_iatRunCallbacks, sizeof(void*), PAGE_READWRITE, &oldProt)) {
         return false;
@@ -305,6 +354,9 @@ void HandleClient(SOCKET client) {
     std::string reqLine = (lineEnd == std::string::npos) ? "" : req.substr(0, lineEnd);
 
     if (reqLine.rfind("GET /health", 0) == 0) {
+        if (!g_hasHook.load(std::memory_order_acquire)) {
+            TryInstallIATHook();
+        }
         uintptr_t obj = 0, fn = 0;
         bool ready = ValidateCallbackObj(obj, fn);
         char json[128];
@@ -318,6 +370,9 @@ void HandleClient(SOCKET client) {
     }
 
     if (reqLine.rfind("POST /join", 0) == 0) {
+        if (!g_hasHook.load(std::memory_order_acquire)) {
+            TryInstallIATHook();
+        }
         std::string body = req.substr(headerEnd + 4, contentLen);
         std::string sid;
         if (!ExtractSessionID(body, sid)) {
@@ -325,12 +380,11 @@ void HandleClient(SOCKET client) {
             return;
         }
         uintptr_t obj = 0, fn = 0;
-        if (!ValidateCallbackObj(obj, fn)) {
+        if (!g_hasHook.load(std::memory_order_acquire) || !ValidateCallbackObj(obj, fn)) {
             SendHTTP(client, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"game callback not ready\"}");
             return;
         }
 
-        // Enqueue for main-thread execution via HookedRunCallbacks
         EnterCriticalSection(&g_lock);
         if (g_doneEvent) ResetEvent(g_doneEvent);
         g_lastDispatchOK = false;
@@ -363,6 +417,14 @@ void HandleClient(SOCKET client) {
 }
 
 DWORD WINAPI WorkerThreadProc(LPVOID) {
+    // Poll safely outside DllMain loader lock until IAT is populated, then install hook.
+    for (int i = 0; i < 300 && !g_stopping.load(std::memory_order_acquire); ++i) {
+        if (TryInstallIATHook()) {
+            break;
+        }
+        Sleep(200);
+    }
+
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         return 1;
@@ -408,8 +470,45 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
 
 }  // namespace
 
-extern "C" __declspec(dllexport) bool GbfrJoinSession(const char* sessionId) {
-    if (!IsValidSessionID(sessionId) || !g_hasHook.load(std::memory_order_acquire)) {
+extern "C" {
+
+DWORD WINAPI XInputGetState(DWORD dwUserIndex, void* pState) {
+    EnsureRealXInput();
+    if (g_realGetState) {
+        return g_realGetState(dwUserIndex, pState);
+    }
+    return kErrDeviceNotConnected;
+}
+
+DWORD WINAPI XInputSetState(DWORD dwUserIndex, void* pVibration) {
+    EnsureRealXInput();
+    if (g_realSetState) {
+        return g_realSetState(dwUserIndex, pVibration);
+    }
+    return kErrDeviceNotConnected;
+}
+
+DWORD WINAPI XInputGetCapabilities(DWORD dwUserIndex, DWORD dwFlags, void* pCapabilities) {
+    EnsureRealXInput();
+    if (g_realGetCapabilities) {
+        return g_realGetCapabilities(dwUserIndex, dwFlags, pCapabilities);
+    }
+    return kErrDeviceNotConnected;
+}
+
+DWORD WINAPI XInputGetDSoundAudioDeviceGuids(DWORD dwUserIndex, void* pDSoundRenderGuid, void* pDSoundCaptureGuid) {
+    EnsureRealXInput();
+    if (g_realGetDSoundGuids) {
+        return g_realGetDSoundGuids(dwUserIndex, pDSoundRenderGuid, pDSoundCaptureGuid);
+    }
+    return kErrDeviceNotConnected;
+}
+
+bool GbfrJoinSession(const char* sessionId) {
+    if (!IsValidSessionID(sessionId)) {
+        return false;
+    }
+    if (!g_hasHook.load(std::memory_order_acquire) && !TryInstallIATHook()) {
         return false;
     }
     uintptr_t obj = 0, fn = 0;
@@ -432,15 +531,14 @@ extern "C" __declspec(dllexport) bool GbfrJoinSession(const char* sessionId) {
     return ok;
 }
 
+}  // extern "C"
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         InitializeCriticalSection(&g_lock);
         g_lockInit = true;
         g_doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (ResolveTargets()) {
-            InstallIATHook();
-        }
         g_workerThread = CreateThread(nullptr, 0, WorkerThreadProc, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_stopping.store(true, std::memory_order_release);
@@ -455,6 +553,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
                 g_workerThread = nullptr;
             }
             RemoveIATHook();
+            if (g_realXInput) {
+                FreeLibrary(g_realXInput);
+                g_realXInput = nullptr;
+            }
             if (g_doneEvent) {
                 CloseHandle(g_doneEvent);
                 g_doneEvent = nullptr;
