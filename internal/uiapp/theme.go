@@ -1,14 +1,19 @@
 package uiapp
 
-import "github.com/egoist/mygo/ui"
+import (
+	"github.com/egoist/mygo/ui"
+
+	"gbfr-lobby-browser/internal/config"
+)
 
 // Granblue Fantasy: Relink inspired color palette (Celestial Deep Navy + Antique Gold + Ivory).
 var (
-	ColWindowBg = ui.Hex("#0D1726")
-	ColHeaderBg = ui.Hex("#09111E")
-	ColPanelBg  = ui.Hex("#132034")
-	ColCardBg   = ui.Hex("#16253C")
-	ColBorder   = ui.Hex("#394F70")
+	ColWindowBg  = ui.Hex("#0D1726")
+	ColHeaderBg  = ui.Hex("#09111E")
+	ColPanelBg   = ui.Hex("#132034")
+	ColCardBg    = ui.Hex("#16253C")
+	ColOverlayBg = ui.RGBA(11, 20, 36, 0.94)
+	ColBorder    = ui.Hex("#394F70")
 
 	ColGold     = ui.Hex("#D4AF5A")
 	ColGoldSoft = ui.Hex("#E7C776")
@@ -52,6 +57,16 @@ var (
 
 // GBFRTheme returns a customized dark ui.Theme styled after Granblue Fantasy: Relink.
 func GBFRTheme() *ui.Theme {
+	return GBFRThemeWithFontSize(config.DefaultFontSize)
+}
+
+// GBFRThemeWithFontSize returns a GBFR dark theme configured with a clamped base font size.
+func GBFRThemeWithFontSize(fontSize float64) *ui.Theme {
+	if fontSize == 0 {
+		fontSize = config.DefaultFontSize
+	}
+	fontSize = config.ClampFontSize(fontSize)
+
 	t := ui.DarkTheme()
 	t.Dark = true
 	t.Background = ColWindowBg
@@ -76,6 +91,19 @@ func GBFRTheme() *ui.Theme {
 	t.Scrollbar = ui.RGBA(147, 170, 199, 0.45)
 	t.Radius = 6
 	t.Spacing = 4
-	t.FontSize = 13
+	t.FontSize = float32(fontSize)
 	return t
+}
+
+// RowHeightForFontSize computes proportional table row height for a given font size.
+func RowHeightForFontSize(sz float64) float32 {
+	if sz == 0 {
+		sz = config.DefaultFontSize
+	}
+	sz = config.ClampFontSize(sz)
+	h := int(sz * 2.75)
+	if h < 30 {
+		return 30
+	}
+	return float32(h)
 }

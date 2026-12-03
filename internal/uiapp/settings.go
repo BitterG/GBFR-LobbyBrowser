@@ -1,0 +1,124 @@
+package uiapp
+
+import (
+	"fmt"
+	"math"
+
+	"github.com/egoist/mygo/ui"
+
+	"gbfr-lobby-browser/internal/config"
+)
+
+type fontPreset struct {
+	Label string
+	Size  float64
+}
+
+var fontPresets = []fontPreset{
+	{Label: "小 12", Size: 12},
+	{Label: "标准 13", Size: 13},
+	{Label: "中 15", Size: 15},
+	{Label: "大 17", Size: 17},
+	{Label: "特大 20", Size: 20},
+}
+
+func (a *AppState) renderSettingsModal(c *ui.Context) {
+	ui.Modal(c, &a.settingsOpen, func() {
+		width := float32(480)
+		if scaled := 460 * a.fontScale(); scaled > width {
+			width = scaled
+		}
+		if width > 640 {
+			width = 640
+		}
+
+		ui.Column(c).Width(width).Padding(18, 20).Gap(14).Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Column(c).Gap(2).Grow(1).Children(func() {
+					ui.Text(c, "界面与悬浮窗设置").FontSize(a.fontSize(3)).Bold().TextColor(ColGoldSoft)
+					ui.Text(c, "调整字体缩放比例及游戏内网络延迟悬浮窗").FontSize(a.fontSize(-1)).TextColor(ColSilver)
+				})
+				if ui.Button(c, "关闭").Clicked() {
+					a.settingsOpen = false
+				}
+			})
+
+			ui.Box(c).Height(1).Background(ColGoldDim)
+
+			// Section 1: Font Size
+			ui.Column(c).Gap(8).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Text(c, "界面字体大小").FontSize(a.fontSize(1)).Bold().TextColor(ColIvory).Grow(1)
+					ui.Text(c, formatFontSizePx(a.settings.FontSize)).FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
+				})
+
+				fontVal := a.settings.FontSize
+				if ui.Slider(c, &fontVal, config.MinFontSize, config.MaxFontSize).
+					Step(0.5).
+					Label("界面字体大小").
+					Grow(1).
+					Changed() {
+					a.SetFontSize(fontVal)
+				}
+
+				ui.Row(c).Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+					for _, p := range fontPresets {
+						isCurrent := math.Abs(a.settings.FontSize-p.Size) < 0.25
+						var btn ui.Element
+						if isCurrent {
+							btn = ui.PrimaryButton(c, p.Label)
+						} else {
+							btn = ui.Button(c, p.Label)
+						}
+						if btn.Clicked() {
+							a.SetFontSize(p.Size)
+						}
+					}
+				})
+			})
+
+			ui.Box(c).Height(1).Background(ColBorder)
+
+			// Section 2: Latency Overlay
+			ui.Column(c).Gap(10).Children(func() {
+				ui.Text(c, "房间网络延迟悬浮窗").FontSize(a.fontSize(1)).Bold().TextColor(ColIvory)
+
+				ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+					ui.Text(c, "开启房间延迟悬浮窗").FontSize(a.fontSize(0)).TextColor(ColIvory).Grow(1)
+					overlayOn := a.settings.OverlayEnabled
+					if ui.Switch(c, &overlayOn).Label("开启房间延迟悬浮窗").Changed() {
+						a.SetOverlayEnabled(overlayOn)
+					}
+				})
+
+				ui.Column(c).Gap(6).Children(func() {
+					opacityPct := math.Round(a.settings.OverlayOpacity * 100)
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "悬浮窗透明度").FontSize(a.fontSize(0)).TextColor(ColSilver).Grow(1)
+						ui.Textf(c, "%d%%", int(opacityPct)).FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
+					})
+					if ui.Slider(c, &opacityPct, config.MinOverlayOpacity*100, config.MaxOverlayOpacity*100).
+						Step(1).
+						Label("悬浮窗透明度").
+						Grow(1).
+						Changed() {
+						a.SetOverlayOpacity(opacityPct / 100.0)
+					}
+				})
+
+				ui.Box(c).Background(ColHeaderBg).Border(1, ColBorder).Radius(6).Padding(8, 10).Children(func() {
+					ui.Text(c, "悬浮窗置顶显示，拖动顶部栏可移动，拖拽边缘/四角可调大小").
+						FontSize(a.fontSize(-1)).TextColor(ColSilver)
+				})
+			})
+		})
+	})
+}
+
+func formatFontSizePx(sz float64) string {
+	rounded := math.Round(sz*10) / 10
+	if math.Abs(rounded-math.Round(rounded)) < 0.05 {
+		return fmt.Sprintf("%.0f px", rounded)
+	}
+	return fmt.Sprintf("%.1f px", rounded)
+}

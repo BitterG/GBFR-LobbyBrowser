@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gbfr-lobby-browser/internal/config"
 	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 	"gbfr-lobby-browser/internal/steam"
@@ -41,16 +42,24 @@ func main() {
 		return
 	}
 
+	settings, err := config.Load()
+	if err != nil {
+		log.Printf("settings load warning (using defaults): %v", err)
+	}
+
 	mygo.App.SetName("GBFR Lobby Browser")
 	mygo.Theme.SetSource(mygo.ThemeDark)
 
 	pfClient := playfab.NewClient(playfab.DefaultTitleID, steamClient)
 	bridgeClient := gamejoin.NewClient("")
+	adapter := &bridgeAdapter{client: bridgeClient}
 	appState := uiapp.NewAppState(uiapp.AppOptions{
 		Fetcher:   pfClient,
-		Bridge:    bridgeClient,
+		Bridge:    adapter,
+		Party:     adapter,
 		FocusGame: gamejoin.FocusGameWindow,
 		OpenURL:   steam.OpenURL,
+		Settings:  settings,
 	})
 
 	mygo.App.WhenReady(func() {
@@ -65,6 +74,7 @@ func main() {
 			Content:         ui.View(appState.View),
 		})
 		appState.SetWindow(win)
+		appState.SyncOverlayOnStartup()
 		win.OnClosed(func() {
 			appState.Shutdown()
 		})
@@ -86,6 +96,57 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// bridgeAdapter adapts *gamejoin.Client to uiapp.JoinBridge, uiapp.LobbyJoiner, and uiapp.PartyMonitor.
+type bridgeAdapter struct {
+	client *gamejoin.Client
+}
+
+func (b *bridgeAdapter) CheckHealth(ctx context.Context) (*gamejoin.HealthStatus, error) {
+	return b.client.CheckHealth(ctx)
+}
+
+func (b *bridgeAdapter) JoinSession(ctx context.Context, sessionID string) error {
+	return b.client.JoinSession(ctx, sessionID)
+}
+
+func (b *bridgeAdapter) JoinLobby(ctx context.Context, target uiapp.JoinTarget) error {
+	return b.client.JoinLobby(ctx, gamejoin.JoinRequest{
+		SessionID:        target.SessionID,
+		ConnectionString: target.ConnectionString,
+		LobbyID:          target.LobbyID,
+		IsQuestMatch:     target.IsQuestMatch,
+	})
+}
+
+func (b *bridgeAdapter) GetPartyStatus(ctx context.Context) (*uiapp.PartySnapshot, error) {
+	st, err := b.client.GetPartyStatus(ctx)
+	if err != nil {
+		return nil, err
+	}
+	peers := make([]uiapp.PartyPeer, 0, len(st.Peers))
+	for _, p := range st.Peers {
+		peers = append(peers, uiapp.PartyPeer{
+			EntityID:        p.EntityID,
+			Name:            p.Name,
+			UniqueID:        p.UniqueID,
+			RTTMs:           p.RTTMs,
+			ConnectionState: p.ConnectionState,
+			IsRelay:         p.IsRelay,
+			ConnectionType:  p.ConnectionType,
+		})
+	}
+	return &uiapp.PartySnapshot{
+		OK:              st.OK,
+		PartyHooked:     st.PartyHooked,
+		InNetwork:       st.InNetwork,
+		ConnectionState: st.ConnectionState,
+		Region:          st.Region,
+		RelayRTTMs:      st.RelayRTTMs,
+		LocalEntityID:   st.LocalEntityID,
+		Peers:           peers,
+	}, nil
 }
 
 func runBridgeCheck() error {

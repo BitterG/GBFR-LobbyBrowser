@@ -2,20 +2,25 @@ package uiapp
 
 import (
 	"context"
+	"math"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"gbfr-lobby-browser/internal/config"
 	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 )
 
 type mockBridge struct {
-	mu     sync.Mutex
-	ready  bool
-	joined chan string
+	mu           sync.Mutex
+	ready        bool
+	joined       chan string
+	joinedTarget chan JoinTarget
 }
 
 func (m *mockBridge) CheckHealth(_ context.Context) (*gamejoin.HealthStatus, error) {
@@ -32,26 +37,102 @@ func (m *mockBridge) JoinSession(_ context.Context, sessionID string) error {
 	return nil
 }
 
+func (m *mockBridge) JoinLobby(_ context.Context, target JoinTarget) error {
+	m.mu.Lock()
+	ch := m.joined
+	tch := m.joinedTarget
+	m.mu.Unlock()
+	if ch != nil {
+		ch <- target.SessionID
+	}
+	if tch != nil {
+		tch <- target
+	}
+	return nil
+}
+
+type mockPartyMonitor struct {
+	mu    sync.Mutex
+	calls atomic.Int32
+	snap  *PartySnapshot
+	err   error
+}
+
+func (m *mockPartyMonitor) GetPartyStatus(_ context.Context) (*PartySnapshot, error) {
+	m.calls.Add(1)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.snap, m.err
+}
+
+type mockOverlayWindow struct {
+	mu          sync.Mutex
+	visible     bool
+	closed      bool
+	opacity     float64
+	width       int
+	height      int
+	invalidated int
+}
+
+func (w *mockOverlayWindow) Show() {
+	w.mu.Lock()
+	w.visible = true
+	w.mu.Unlock()
+}
+
+func (w *mockOverlayWindow) Hide() {
+	w.mu.Lock()
+	w.visible = false
+	w.mu.Unlock()
+}
+
+func (w *mockOverlayWindow) Close() {
+	w.mu.Lock()
+	w.visible = false
+	w.closed = true
+	w.mu.Unlock()
+}
+
+func (w *mockOverlayWindow) Invalidate() {
+	w.mu.Lock()
+	w.invalidated++
+	w.mu.Unlock()
+}
+
+func (w *mockOverlayWindow) SetOpacity(v float64) {
+	w.mu.Lock()
+	w.opacity = v
+	w.mu.Unlock()
+}
+
+func (w *mockOverlayWindow) Size() (int, int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.width, w.height
+}
+
 func sampleLobbies() []playfab.Lobby {
 	return []playfab.Lobby{
 		{
-			LobbyID:         "lobby-open-steam",
-			SessionID:       "AAAABBBBCCCCDDDD",
-			CurrentPlayers:  2,
-			MaxPlayers:      4,
-			MembershipLock:  "Unlocked",
-			IsQuestMatch:    true,
-			QuestID:         4223776,
-			QuestHex:        "407320",
-			QuestName:       "终末的幻象",
-			DifficultyLabel: "PROUD",
-			Level:           100,
-			Power:           34500,
-			Region:          1,
-			RegionLabel:     "日本",
-			LeaderName:      "Gran",
-			LeaderPlatform:  1,
-			PlatformLabel:   "Steam",
+			LobbyID:          "lobby-open-steam",
+			SessionID:        "AAAABBBBCCCCDDDD",
+			ConnectionString: "conn-open-steam",
+			CurrentPlayers:   2,
+			MaxPlayers:       4,
+			MembershipLock:   "Unlocked",
+			IsQuestMatch:     true,
+			QuestID:          4223776,
+			QuestHex:         "407320",
+			QuestName:        "终末的幻象",
+			DifficultyLabel:  "PROUD",
+			Level:            100,
+			Power:            34500,
+			Region:           1,
+			RegionLabel:      "日本",
+			LeaderName:       "Gran",
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
 		},
 		{
 			LobbyID:         "lobby-locked-ps5",
@@ -80,13 +161,17 @@ func sampleLobbies() []playfab.Lobby {
 func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	var copied string
 	bridge := &mockBridge{
-		ready:  true,
-		joined: make(chan string, 1),
+		ready:        true,
+		joined:       make(chan string, 1),
+		joinedTarget: make(chan JoinTarget, 1),
 	}
 	app := NewAppState(AppOptions{
-		Bridge: bridge,
-		CopyFn: func(s string) { copied = s },
+		Bridge:       bridge,
+		CopyFn:       func(s string) { copied = s },
+		SaveSettings: func(config.Settings) error { return nil },
 	})
+	defer app.Shutdown()
+
 	app.SetBridgeReady(true)
 	app.SetLobbies(sampleLobbies(), 293)
 
@@ -100,6 +185,9 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	}
 	if !tester.HasText("进程内直连已就绪") {
 		t.Fatalf("expected ready bridge badge in header")
+	}
+	if !tester.HasText("设置") {
+		t.Fatalf("expected settings button in header")
 	}
 	if !tester.HasText("终末的幻象") {
 		t.Fatalf("expected quest name in table")
@@ -120,12 +208,12 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 		t.Fatalf("expected join to copy backup session ID, got %q", copied)
 	}
 	select {
-	case sid := <-bridge.joined:
-		if sid != "AAAABBBBCCCCDDDD" {
-			t.Fatalf("bridge joined = %q, want AAAABBBBCCCCDDDD", sid)
+	case target := <-bridge.joinedTarget:
+		if target.SessionID != "AAAABBBBCCCCDDDD" || target.ConnectionString != "conn-open-steam" || target.LobbyID != "lobby-open-steam" || !target.IsQuestMatch {
+			t.Fatalf("bridge joined target = %+v", target)
 		}
 	case <-time.After(1 * time.Second):
-		t.Fatalf("timed out waiting for bridge.JoinSession")
+		t.Fatalf("timed out waiting for bridge.JoinLobby")
 	}
 
 	// Toggle off "仅可加入(未锁)" to reveal locked PS5 lobby
@@ -148,5 +236,302 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	}
 	if !tester.HasText("终末的幻象") {
 		t.Fatalf("expected existing lobby rows to stay visible during cooldown")
+	}
+}
+
+func TestFontSizeScalingAndSettingsModal(t *testing.T) {
+	settingsPath := filepath.Join(t.TempDir(), "settings.json")
+	mockOverlay := &mockOverlayWindow{width: 440, height: 260, opacity: 0.85}
+
+	app := NewAppState(AppOptions{
+		Settings:     config.DefaultSettings(),
+		SaveSettings: func(s config.Settings) error { return config.SaveTo(settingsPath, s) },
+	})
+	defer app.Shutdown()
+	app.overlayFactory = func() overlayWindowHandle { return mockOverlay }
+	app.overlayWin = mockOverlay
+
+	app.SetFontSize(20)
+	if app.theme.FontSize != 20 {
+		t.Fatalf("theme.FontSize = %v, want 20", app.theme.FontSize)
+	}
+	if app.tableState.RowHeight != 55 {
+		t.Fatalf("tableState.RowHeight = %v, want 55", app.tableState.RowHeight)
+	}
+	mockOverlay.mu.Lock()
+	inv := mockOverlay.invalidated
+	mockOverlay.mu.Unlock()
+	if inv == 0 {
+		t.Fatalf("expected SetFontSize to invalidate overlay window")
+	}
+
+	app.SetFontSize(7)
+	if app.theme.FontSize != 10 || app.tableState.RowHeight != 30 {
+		t.Fatalf("clamped min font size got font=%v rowH=%v, want 10 and 30", app.theme.FontSize, app.tableState.RowHeight)
+	}
+
+	app.SetFontSize(28)
+	if app.theme.FontSize != 22 || app.tableState.RowHeight != 60 {
+		t.Fatalf("clamped max font size got font=%v rowH=%v, want 22 and 60", app.theme.FontSize, app.tableState.RowHeight)
+	}
+
+	app.SetFontSize(13)
+	app.SetLobbies(sampleLobbies(), 10)
+	tester := ui.NewTester(app.View, 1260, 760)
+
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("click settings button failed: %v", err)
+	}
+	tester.Frame()
+
+	for _, expected := range []string{
+		"界面与悬浮窗设置",
+		"界面字体大小",
+		"开启房间延迟悬浮窗",
+		"悬浮窗透明度",
+		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽边缘/四角可调大小",
+	} {
+		if !tester.HasText(expected) {
+			t.Fatalf("expected settings modal text %q", expected)
+		}
+	}
+
+	if err := tester.Click("大 17"); err != nil {
+		t.Fatalf("click font preset 大 17 failed: %v", err)
+	}
+	tester.Frame()
+	if app.Settings().FontSize != 17 || app.tableState.RowHeight != 46 {
+		t.Fatalf("preset 大 17 gave font=%v rowH=%v", app.Settings().FontSize, app.tableState.RowHeight)
+	}
+	if !tester.HasText("17 px") {
+		t.Fatalf("expected 17 px readout in modal")
+	}
+
+	saved, err := config.LoadFrom(settingsPath)
+	if err != nil {
+		t.Fatalf("LoadFrom saved settings failed: %v", err)
+	}
+	if saved.FontSize != 17 {
+		t.Fatalf("persisted FontSize = %v, want 17", saved.FontSize)
+	}
+
+	// Toggle overlay switch in modal
+	sw, ok := tester.AccessByRole(ui.RoleSwitch, "开启房间延迟悬浮窗")
+	if !ok {
+		t.Fatalf("expected RoleSwitch for 开启房间延迟悬浮窗")
+	}
+	tester.ClickAt(sw.Bounds.X+sw.Bounds.W/2, sw.Bounds.Y+sw.Bounds.H/2)
+	tester.Frame()
+	if !app.Settings().OverlayEnabled {
+		t.Fatalf("expected OverlayEnabled=true after toggling switch")
+	}
+	mockOverlay.mu.Lock()
+	visAfterSwitch := mockOverlay.visible
+	mockOverlay.mu.Unlock()
+	if !visAfterSwitch {
+		t.Fatalf("expected overlay window to show when switch toggled on")
+	}
+
+	if err := tester.Click("关闭"); err != nil {
+		t.Fatalf("click close settings modal failed: %v", err)
+	}
+	tester.Frame()
+	if tester.HasText("界面与悬浮窗设置") {
+		t.Fatalf("expected settings modal to close")
+	}
+}
+
+func TestOverlayLifecycleOpacityAndPolling(t *testing.T) {
+	party := &mockPartyMonitor{
+		snap: &PartySnapshot{
+			OK:              true,
+			PartyHooked:     true,
+			InNetwork:       false,
+			ConnectionState: "not_in_room",
+			RelayRTTMs:      -1,
+		},
+	}
+	mockOverlay := &mockOverlayWindow{width: 440, height: 260}
+	var savedMu sync.Mutex
+	var lastSaved config.Settings
+
+	app := NewAppState(AppOptions{
+		Party:    party,
+		Settings: config.DefaultSettings(),
+		SaveSettings: func(s config.Settings) error {
+			savedMu.Lock()
+			lastSaved = s
+			savedMu.Unlock()
+			return nil
+		},
+	})
+	defer app.Shutdown()
+	app.overlayFactory = func() overlayWindowHandle { return mockOverlay }
+
+	// Enable overlay -> window shown with opacity 0.85, polling starts
+	app.SetOverlayEnabled(true)
+
+	mockOverlay.mu.Lock()
+	vis := mockOverlay.visible
+	op := mockOverlay.opacity
+	mockOverlay.mu.Unlock()
+	if !vis || math.Abs(op-0.85) > 0.001 {
+		t.Fatalf("overlay after enable: visible=%v opacity=%v", vis, op)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for party.calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if party.calls.Load() == 0 {
+		t.Fatalf("expected PartyMonitor.GetPartyStatus to be polled when overlay enabled")
+	}
+
+	// Adjust opacity live and check clamping
+	app.SetOverlayOpacity(0.55)
+	mockOverlay.mu.Lock()
+	op = mockOverlay.opacity
+	mockOverlay.mu.Unlock()
+	if math.Abs(op-0.55) > 0.001 {
+		t.Fatalf("overlay opacity = %v, want 0.55", op)
+	}
+
+	app.SetOverlayOpacity(0.10)
+	if app.Settings().OverlayOpacity != 0.25 {
+		t.Fatalf("expected opacity clamped to 0.25, got %v", app.Settings().OverlayOpacity)
+	}
+
+	// Disable overlay -> window hidden, polling stops
+	app.SetOverlayEnabled(false)
+	mockOverlay.mu.Lock()
+	vis = mockOverlay.visible
+	mockOverlay.mu.Unlock()
+	if vis {
+		t.Fatalf("expected overlay window hidden after disable")
+	}
+
+	savedMu.Lock()
+	disabledSaved := !lastSaved.OverlayEnabled
+	savedMu.Unlock()
+	if !disabledSaved {
+		t.Fatalf("expected OverlayEnabled=false to be persisted")
+	}
+}
+
+func TestOverlayViewStatesAndControls(t *testing.T) {
+	mockOverlay := &mockOverlayWindow{width: 440, height: 260}
+	app := NewAppState(AppOptions{
+		Settings: config.Settings{
+			FontSize:       13,
+			OverlayEnabled: true,
+			OverlayOpacity: 0.85,
+			OverlayWidth:   440,
+			OverlayHeight:  260,
+		},
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+	app.overlayWin = mockOverlay
+
+	tester := ui.NewTester(app.OverlayView, 440, 260)
+
+	// 1. plugin_unready
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     false,
+		InNetwork:       false,
+		ConnectionState: "plugin_unready",
+		RelayRTTMs:      -1,
+	})
+	tester.Frame()
+	if !tester.HasText("GBFR 网络监控") || !tester.HasText("未加载插件") {
+		t.Fatalf("expected plugin_unready state to render")
+	}
+
+	// 2. not_in_room
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       false,
+		ConnectionState: "not_in_room",
+		RelayRTTMs:      -1,
+	})
+	tester.Frame()
+	if !tester.HasText("未在房间") || !tester.HasText("当前未在联机房间中") {
+		t.Fatalf("expected not_in_room state to render")
+	}
+
+	// 3. connected with relay & direct peers
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       true,
+		ConnectionState: "connected",
+		Region:          "japaneast",
+		RelayRTTMs:      42,
+		LocalEntityID:   "LOCAL001",
+		Peers: []PartyPeer{
+			{
+				EntityID:        "5678EF01",
+				Name:            "Vane",
+				UniqueID:        2,
+				RTTMs:           68,
+				ConnectionState: "connected",
+				IsRelay:         true,
+				ConnectionType:  "relay",
+			},
+			{
+				EntityID:        "ABCD1234",
+				Name:            "",
+				UniqueID:        3,
+				RTTMs:           24,
+				ConnectionState: "connected",
+				IsRelay:         false,
+				ConnectionType:  "direct",
+			},
+		},
+	})
+	tester.Frame()
+
+	for _, expected := range []string{
+		"已连接",
+		"日本东部 (japaneast)",
+		"42 ms",
+		"Vane #2",
+		"68 ms",
+		"Azure 中继",
+		"ABCD1234 #3",
+		"24 ms",
+		"直连 P2P",
+		"85%",
+	} {
+		if !tester.HasText(expected) {
+			t.Fatalf("expected connected overlay text %q", expected)
+		}
+	}
+
+	// Quick opacity - / + buttons
+	if err := tester.Click("-"); err != nil {
+		t.Fatalf("click - opacity button failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("75%") {
+		t.Fatalf("expected opacity readout 75%% after -, got settings=%+v", app.Settings())
+	}
+
+	if err := tester.Click("+"); err != nil {
+		t.Fatalf("click + opacity button failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("85%") {
+		t.Fatalf("expected opacity readout 85%% after +, got settings=%+v", app.Settings())
+	}
+
+	// Close button sets OverlayEnabled = false
+	if err := tester.Click("×"); err != nil {
+		t.Fatalf("click × close button failed: %v", err)
+	}
+	if app.Settings().OverlayEnabled {
+		t.Fatalf("expected OverlayEnabled=false after clicking ×")
 	}
 }

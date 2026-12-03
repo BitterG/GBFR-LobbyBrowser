@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gbfr-lobby-browser/internal/config"
 	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 )
@@ -23,20 +26,73 @@ type LobbyFetcher interface {
 	TitleID() string
 }
 
+// JoinTarget describes a lobby to join via the in-process companion plugin.
+type JoinTarget struct {
+	SessionID        string
+	ConnectionString string
+	LobbyID          string
+	IsQuestMatch     bool
+}
+
 // JoinBridge dispatches an in-game join request to the running GBFR companion plugin.
 type JoinBridge interface {
 	CheckHealth(ctx context.Context) (*gamejoin.HealthStatus, error)
 	JoinSession(ctx context.Context, sessionID string) error
 }
 
+// LobbyJoiner is optionally implemented by bridges supporting full lobby metadata.
+type LobbyJoiner interface {
+	JoinLobby(ctx context.Context, target JoinTarget) error
+}
+
+// PartyPeer describes a remote peer in the active PlayFab Party network.
+type PartyPeer struct {
+	EntityID        string
+	Name            string
+	UniqueID        uint16
+	RTTMs           int
+	ConnectionState string
+	IsRelay         bool
+	ConnectionType  string
+}
+
+// PartySnapshot describes the local game's PlayFab Party network status.
+type PartySnapshot struct {
+	OK              bool
+	PartyHooked     bool
+	InNetwork       bool
+	ConnectionState string
+	Region          string
+	RelayRTTMs      int
+	LocalEntityID   string
+	Peers           []PartyPeer
+}
+
+// PartyMonitor queries live PlayFab Party telemetry from the companion plugin.
+type PartyMonitor interface {
+	GetPartyStatus(ctx context.Context) (*PartySnapshot, error)
+}
+
+type overlayWindowHandle interface {
+	Show()
+	Hide()
+	Close()
+	Invalidate()
+	SetOpacity(float64)
+	Size() (int, int)
+}
+
 // AppOptions configures AppState dependencies and platform hooks.
 type AppOptions struct {
-	Fetcher   LobbyFetcher
-	Bridge    JoinBridge
-	FocusGame func() bool
-	SteamID   uint64
-	CopyFn    func(string)
-	OpenURL   func(string) error
+	Fetcher      LobbyFetcher
+	Bridge       JoinBridge
+	Party        PartyMonitor
+	FocusGame    func() bool
+	SteamID      uint64
+	CopyFn       func(string)
+	OpenURL      func(string) error
+	Settings     config.Settings
+	SaveSettings func(config.Settings) error
 }
 
 var regionOptions = []string{
@@ -51,14 +107,27 @@ var regionOptions = []string{
 
 // AppState holds the UI state and coordinates background PlayFab and bridge queries.
 type AppState struct {
-	win       *mygo.Window
-	fetcher   LobbyFetcher
-	bridge    JoinBridge
-	focusGame func() bool
-	steamID   uint64
-	copyFn    func(string)
-	openURL   func(string) error
-	theme     *ui.Theme
+	win          *mygo.Window
+	fetcher      LobbyFetcher
+	bridge       JoinBridge
+	party        PartyMonitor
+	focusGame    func() bool
+	steamID      uint64
+	copyFn       func(string)
+	openURL      func(string) error
+	theme        *ui.Theme
+	settings     config.Settings
+	saveSettings func(config.Settings) error
+
+	settingsOpen bool
+
+	overlayWin       overlayWindowHandle
+	overlayFactory   func() overlayWindowHandle
+	partySnapshot    *PartySnapshot
+	partyErr         string
+	overlayPollMu    sync.Mutex
+	stopOverlayPoll  chan struct{}
+	overlayPollingOn bool
 
 	loading       bool
 	errText       string
@@ -103,14 +172,22 @@ func NewAppState(opts AppOptions) *AppState {
 	if copyFn == nil {
 		copyFn = func(s string) { mygo.Clipboard.WriteText(s) }
 	}
+	settings := opts.Settings.Normalized()
+	saveFn := opts.SaveSettings
+	if saveFn == nil {
+		saveFn = config.Save
+	}
 	a := &AppState{
 		fetcher:        opts.Fetcher,
 		bridge:         opts.Bridge,
+		party:          opts.Party,
 		focusGame:      opts.FocusGame,
 		steamID:        opts.SteamID,
 		copyFn:         copyFn,
 		openURL:        opts.OpenURL,
-		theme:          GBFRTheme(),
+		theme:          GBFRThemeWithFontSize(settings.FontSize),
+		settings:       settings,
+		saveSettings:   saveFn,
 		titleID:        titleID,
 		platSteam:      true,
 		platPS5:        true,
@@ -123,6 +200,7 @@ func NewAppState(opts AppOptions) *AppState {
 		sortOrder:      ui.SortOrder{Column: "players", Descending: true},
 		stopAuto:       make(chan struct{}),
 	}
+	a.overlayFactory = a.createDefaultOverlayWindow
 	a.tableState.Key = func(row int) any {
 		if row >= 0 && row < len(a.viewLobbies) {
 			return a.viewLobbies[row].LobbyID
@@ -137,7 +215,7 @@ func NewAppState(opts AppOptions) *AppState {
 	}
 	a.tableState.Selected = &a.selectedIdx
 	a.tableState.Sort = &a.sortOrder
-	a.tableState.RowHeight = 36
+	a.tableState.RowHeight = RowHeightForFontSize(settings.FontSize)
 	return a
 }
 
@@ -146,10 +224,64 @@ func (a *AppState) SetWindow(w *mygo.Window) {
 	a.win = w
 }
 
+// Settings returns a copy of the current normalized settings.
+func (a *AppState) Settings() config.Settings {
+	return a.settings
+}
+
+func (a *AppState) persistSettings() {
+	if a.saveSettings != nil {
+		_ = a.saveSettings(a.settings)
+	}
+}
+
 func (a *AppState) invalidate() {
 	if a.win != nil {
 		a.win.Invalidate()
 	}
+}
+
+func (a *AppState) invalidateOverlay() {
+	if a.overlayWin != nil {
+		a.overlayWin.Invalidate()
+	}
+}
+
+func (a *AppState) invalidateAll() {
+	a.invalidate()
+	a.invalidateOverlay()
+}
+
+// SetFontSize updates theme font size, scales table RowHeight proportionally, persists settings, and invalidates windows.
+func (a *AppState) SetFontSize(sz float64) {
+	clamped := config.ClampFontSize(sz)
+	a.settings.FontSize = clamped
+	if a.theme != nil {
+		a.theme.FontSize = float32(clamped)
+	}
+	a.tableState.RowHeight = RowHeightForFontSize(clamped)
+	a.persistSettings()
+	a.invalidateAll()
+}
+
+func (a *AppState) fontSize(delta float64) float32 {
+	base := config.DefaultFontSize
+	if a.theme != nil && a.theme.FontSize > 0 {
+		base = float64(a.theme.FontSize)
+	}
+	return float32(math.Max(9, base+delta))
+}
+
+func (a *AppState) fontScale() float32 {
+	base := config.DefaultFontSize
+	if a.theme != nil && a.theme.FontSize > 0 {
+		base = float64(a.theme.FontSize)
+	}
+	s := float32(base / config.DefaultFontSize)
+	if s < 0.9 {
+		return 0.9
+	}
+	return s
 }
 
 // SetLobbies replaces the current lobby snapshot (for tests or initial data) and applies filters.
@@ -223,10 +355,15 @@ func (a *AppState) StartAutoRefreshLoop() {
 	}()
 }
 
-// Shutdown stops background loops.
+// Shutdown stops background loops and closes the overlay window if open.
 func (a *AppState) Shutdown() {
 	if a.closed.CompareAndSwap(false, true) {
 		close(a.stopAuto)
+		a.stopOverlayPolling()
+		if a.overlayWin != nil {
+			a.overlayWin.Close()
+			a.overlayWin = nil
+		}
 	}
 }
 
@@ -504,14 +641,16 @@ func (a *AppState) View(c *ui.Context) {
 		ui.Box(c).Height(1).Background(ColGoldDim)
 		a.renderFooter(c)
 	})
+
+	a.renderSettingsModal(c)
 }
 
 func (a *AppState) renderHeader(c *ui.Context) {
 	ui.Row(c).Background(ColHeaderBg).Padding(12, 18).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Column(c).Gap(2).Children(func() {
-			ui.Text(c, "GRANBLUE FANTASY: Relink").FontSize(11).Bold().TextColor(ColGold)
+			ui.Text(c, "GRANBLUE FANTASY: Relink").FontSize(a.fontSize(-2)).Bold().TextColor(ColGold)
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "联机大厅搜索器").FontSize(18).Bold().TextColor(ColIvory)
+				ui.Text(c, "联机大厅搜索器").FontSize(a.fontSize(5)).Bold().TextColor(ColIvory)
 				a.renderStatusPill(c)
 				a.renderBridgePill(c)
 			})
@@ -519,7 +658,7 @@ func (a *AppState) renderHeader(c *ui.Context) {
 
 		ui.Spacer(c)
 
-		if ui.SearchField(c, &a.searchQuery).Placeholder("搜索任务 / 房主 / 会话ID…").Label("搜索房间").Width(220).Changed() {
+		if ui.SearchField(c, &a.searchQuery).Placeholder("搜索任务 / 房主 / 会话ID…").Label("搜索房间").Width(200).Changed() {
 			a.ApplyFilters()
 		}
 
@@ -538,6 +677,10 @@ func (a *AppState) renderHeader(c *ui.Context) {
 		}
 		if ui.PrimaryButton(c, btnLabel).Disabled(a.loading || cd > 0).Clicked() {
 			a.Refresh()
+		}
+
+		if ui.Button(c, "设置").Clicked() {
+			a.settingsOpen = true
 		}
 	})
 }
@@ -561,15 +704,15 @@ func (a *AppState) renderStatusPill(c *ui.Context) {
 	} else {
 		text = fmt.Sprintf("PlayFab %s · 准备就绪", a.titleID)
 	}
-	pill(c, text, bg, fg)
+	pillScaled(c, text, bg, fg, a.fontSize(-2))
 }
 
 func (a *AppState) renderBridgePill(c *ui.Context) {
 	if a.bridgeReady {
-		pill(c, "进程内直连已就绪", ColOpenBg, ColOpenText)
+		pillScaled(c, "进程内直连已就绪", ColOpenBg, ColOpenText, a.fontSize(-2))
 		return
 	}
-	pill(c, "未加载进程内插件", ColPanelBg, ColSilver)
+	pillScaled(c, "未加载进程内插件", ColPanelBg, ColSilver, a.fontSize(-2))
 }
 
 func (a *AppState) renderFilters(c *ui.Context) {
@@ -579,7 +722,7 @@ func (a *AppState) renderFilters(c *ui.Context) {
 		}
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "平台:").FontSize(12).TextColor(ColSilver)
+			ui.Text(c, "平台:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
 			if ui.Checkbox(c, &a.platSteam, "Steam").Changed() {
 				a.ApplyFilters()
 			}
@@ -592,8 +735,8 @@ func (a *AppState) renderFilters(c *ui.Context) {
 		})
 
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "地区:").FontSize(12).TextColor(ColSilver)
-			if ui.Select(c, &a.regionFilter, regionOptions).Label("地区筛选").Width(116).Changed() {
+			ui.Text(c, "地区:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
+			if ui.Select(c, &a.regionFilter, regionOptions).Label("地区筛选").Width(116 * a.fontScale()).Changed() {
 				a.ApplyFilters()
 			}
 		})
@@ -615,13 +758,13 @@ func (a *AppState) renderFilters(c *ui.Context) {
 func (a *AppState) renderCooldownBanner(c *ui.Context, sec int) {
 	ui.Row(c).Background(ColPassBg).Border(1, ColGoldDim).Padding(8, 16).Gap(10).AlignItems(ui.Center).Children(func() {
 		ui.Textf(c, "PlayFab 频率限制冷却中，请等待 %d 秒后再刷新（已保留当前列表，可继续直接加入；单次刷新已优化为 1 次请求）", sec).
-			FontSize(12).TextColor(ColPassText).Grow(1)
+			FontSize(a.fontSize(-1)).TextColor(ColPassText).Grow(1)
 	})
 }
 
 func (a *AppState) renderErrorBanner(c *ui.Context) {
 	ui.Row(c).Background(ColErrBg).Border(1, ColErrBorder).Padding(8, 16).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "查询失败: "+a.errText).FontSize(12).TextColor(ColErrText).Grow(1)
+		ui.Text(c, "查询失败: "+a.errText).FontSize(a.fontSize(-1)).TextColor(ColErrText).Grow(1)
 		if ui.Button(c, "重试").Clicked() {
 			a.Refresh()
 		}
@@ -633,28 +776,29 @@ func (a *AppState) renderTable(c *ui.Context) {
 		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
 			if a.loading {
 				ui.Spinner(c).Label("正在拉取全服房间")
-				ui.Text(c, "正在从 PlayFab 获取实时大厅列表…").FontSize(14).TextColor(ColSilver)
+				ui.Text(c, "正在从 PlayFab 获取实时大厅列表…").FontSize(a.fontSize(1)).TextColor(ColSilver)
 			} else if len(a.allLobbies) == 0 {
-				ui.Text(c, "暂无房间数据").FontSize(15).Bold().TextColor(ColIvory)
-				ui.Text(c, "请确认 Steam 客户端已启动并登录，然后点击右上角「刷新 (F5)」").FontSize(12).TextColor(ColSilver)
+				ui.Text(c, "暂无房间数据").FontSize(a.fontSize(2)).Bold().TextColor(ColIvory)
+				ui.Text(c, "请确认 Steam 客户端已启动并登录，然后点击右上角「刷新 (F5)」").FontSize(a.fontSize(-1)).TextColor(ColSilver)
 			} else {
-				ui.Text(c, "没有符合当前筛选条件的房间").FontSize(15).Bold().TextColor(ColIvory)
-				ui.Text(c, "可尝试取消「仅可加入(未锁)」或放宽地区 / 关键词筛选").FontSize(12).TextColor(ColSilver)
+				ui.Text(c, "没有符合当前筛选条件的房间").FontSize(a.fontSize(2)).Bold().TextColor(ColIvory)
+				ui.Text(c, "可尝试取消「仅可加入(未锁)」或放宽地区 / 关键词筛选").FontSize(a.fontSize(-1)).TextColor(ColSilver)
 			}
 		})
 		return
 	}
 
+	scale := a.fontScale()
 	cols := []ui.TableColumn{
-		{Title: "类型", ID: "type", Width: 84, Sortable: true},
-		{Title: "任务 / 房态", ID: "quest", MinWidth: 210, Sortable: true},
-		{Title: "难度 / 战力", ID: "power", Width: 146, Sortable: true},
-		{Title: "人数", ID: "players", Width: 64, Align: ui.Center, Sortable: true},
-		{Title: "状态", ID: "status", Width: 96, Sortable: true},
-		{Title: "平台", ID: "platform", Width: 74, Sortable: true},
-		{Title: "房主", ID: "leader", Width: 148, Sortable: true},
-		{Title: "会话 ID", ID: "session", Width: 160},
-		{Title: "操作", ID: "action", Width: 152, Fixed: true, Align: ui.Center},
+		{Title: "类型", ID: "type", Width: 84 * scale, Sortable: true},
+		{Title: "任务 / 房态", ID: "quest", MinWidth: 210 * scale, Sortable: true},
+		{Title: "难度 / 战力", ID: "power", Width: 146 * scale, Sortable: true},
+		{Title: "人数", ID: "players", Width: 64 * scale, Align: ui.Center, Sortable: true},
+		{Title: "状态", ID: "status", Width: 96 * scale, Sortable: true},
+		{Title: "平台", ID: "platform", Width: 74 * scale, Sortable: true},
+		{Title: "房主", ID: "leader", Width: 148 * scale, Sortable: true},
+		{Title: "会话 ID", ID: "session", Width: 160 * scale},
+		{Title: "操作", ID: "action", Width: 152 * scale, Fixed: true, Align: ui.Center},
 	}
 
 	tbl := ui.Table(c, &a.tableState, cols, len(a.viewLobbies), func(row, col int) {
@@ -662,25 +806,25 @@ func (a *AppState) renderTable(c *ui.Context) {
 		switch col {
 		case 0:
 			if lb.IsQuestMatch {
-				pill(c, "任务匹配", ColTypeQuestBg, ColTypeQuestText)
+				pillScaled(c, "任务匹配", ColTypeQuestBg, ColTypeQuestText, a.fontSize(-2))
 			} else {
-				pill(c, "自由大厅", ColTypeFreeBg, ColTypeFreeText)
+				pillScaled(c, "自由大厅", ColTypeFreeBg, ColTypeFreeText, a.fontSize(-2))
 			}
 		case 1:
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, lb.QuestName).SingleLine().TextColor(ColIvory).Grow(1)
 				if lb.QuestHex != "" {
-					ui.Text(c, "#"+lb.QuestHex).FontSize(11).TextColor(ColSilver).SingleLine()
+					ui.Text(c, "#"+lb.QuestHex).FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
 				}
 			})
 		case 2:
 			rBg, rFg := rankColors(lb.DifficultyLabel)
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				pill(c, lb.DifficultyLabel, rBg, rFg)
+				pillScaled(c, lb.DifficultyLabel, rBg, rFg, a.fontSize(-2))
 				if lb.Power > 0 {
-					ui.Textf(c, "%d", lb.Power).FontSize(12).TextColor(ColSilver).SingleLine()
+					ui.Textf(c, "%d", lb.Power).FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine()
 				} else if lb.Level > 0 {
-					ui.Textf(c, "Lv.%d", lb.Level).FontSize(12).TextColor(ColSilver).SingleLine()
+					ui.Textf(c, "Lv.%d", lb.Level).FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine()
 				}
 			})
 		case 3:
@@ -694,19 +838,19 @@ func (a *AppState) renderTable(c *ui.Context) {
 		case 4:
 			switch {
 			case lb.IsLocked || lb.InProgress:
-				pill(c, "锁定/进行中", ColLockBg, ColLockText)
+				pillScaled(c, "锁定/进行中", ColLockBg, ColLockText, a.fontSize(-2))
 			case lb.HasPassword:
-				pill(c, "需密码", ColPassBg, ColPassText)
+				pillScaled(c, "需密码", ColPassBg, ColPassText, a.fontSize(-2))
 			default:
-				pill(c, "可加入", ColOpenBg, ColOpenText)
+				pillScaled(c, "可加入", ColOpenBg, ColOpenText, a.fontSize(-2))
 			}
 		case 5:
 			pBg, pFg := platformColors(lb.LeaderPlatform)
-			pill(c, lb.PlatformLabel, pBg, pFg)
+			pillScaled(c, lb.PlatformLabel, pBg, pFg, a.fontSize(-2))
 		case 6:
 			ui.Text(c, lb.LeaderName).SingleLine().TextColor(ColIvory)
 		case 7:
-			ui.Text(c, lb.SessionID).SingleLine().FontSize(12).TextColor(ColGoldSoft)
+			ui.Text(c, lb.SessionID).SingleLine().FontSize(a.fontSize(-1)).TextColor(ColGoldSoft)
 		case 8:
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				if ui.PrimaryButton(c.Key("join-"+lb.LobbyID), "加入").Clicked() {
@@ -733,16 +877,16 @@ func (a *AppState) renderFooter(c *ui.Context) {
 			lb := a.viewLobbies[a.selectedIdx]
 			ui.Column(c).Gap(2).Grow(1).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, lb.QuestName).Bold().FontSize(14).TextColor(ColGoldSoft).SingleLine()
+					ui.Text(c, lb.QuestName).Bold().FontSize(a.fontSize(1)).TextColor(ColGoldSoft).SingleLine()
 					if lb.QuestHex != "" {
-						ui.Text(c, "#"+lb.QuestHex).FontSize(12).TextColor(ColSilver)
+						ui.Text(c, "#"+lb.QuestHex).FontSize(a.fontSize(-1)).TextColor(ColSilver)
 					}
-					ui.Textf(c, "· 会话ID: %s", lb.SessionID).FontSize(12).TextColor(ColIvory).SingleLine()
+					ui.Textf(c, "· 会话ID: %s", lb.SessionID).FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine()
 				})
 				ui.Textf(c, "房主: %s (%s) · 地区: %s · 人数: %d/%d · 等级/战力: Lv.%d / %d",
 					lb.LeaderName, lb.PlatformLabel, lb.RegionLabel,
 					lb.CurrentPlayers, lb.MaxPlayers, lb.Level, lb.Power).
-					FontSize(12).TextColor(ColSilver).SingleLine()
+					FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine()
 			})
 
 			if ui.PrimaryButton(c, "直接加入房间").Clicked() {
@@ -753,7 +897,7 @@ func (a *AppState) renderFooter(c *ui.Context) {
 			}
 		} else {
 			ui.Text(c, "提示：在游戏内加载 plugin\\gbfr_join_bridge.dll 后，点击「加入」或双击房间即可直接在游戏进程内进房（未加载时自动复制会话 ID 并切回游戏）").
-				FontSize(12).TextColor(ColSilver).Grow(1)
+				FontSize(a.fontSize(-1)).TextColor(ColSilver).Grow(1)
 		}
 	})
 }
@@ -770,11 +914,11 @@ func (a *AppState) copySession(c *ui.Context, lb playfab.Lobby) {
 }
 
 func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
-	if lb.SessionID == "" {
+	if lb.SessionID == "" && lb.ConnectionString == "" {
 		c.Toast("该房间没有可用的会话 ID")
 		return
 	}
-	if a.copyFn != nil {
+	if lb.SessionID != "" && a.copyFn != nil {
 		a.copyFn(lb.SessionID)
 	}
 	if a.bridge == nil {
@@ -782,13 +926,27 @@ func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 		return
 	}
 
-	sid := lb.SessionID
-	c.Toast("正在请求游戏内加入 " + sid + "…")
+	target := JoinTarget{
+		SessionID:        lb.SessionID,
+		ConnectionString: lb.ConnectionString,
+		LobbyID:          lb.LobbyID,
+		IsQuestMatch:     lb.IsQuestMatch,
+	}
+	displayID := target.SessionID
+	if displayID == "" {
+		displayID = target.LobbyID
+	}
+	c.Toast("正在请求游戏内加入 " + displayID + "…")
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		err := a.bridge.JoinSession(ctx, sid)
+		var err error
+		if lj, ok := a.bridge.(LobbyJoiner); ok {
+			err = lj.JoinLobby(ctx, target)
+		} else {
+			err = a.bridge.JoinSession(ctx, target.SessionID)
+		}
 		if a.closed.Load() {
 			return
 		}
@@ -799,20 +957,20 @@ func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 				if a.focusGame != nil {
 					a.focusGame()
 				}
-				a.pendingToast = "已发送进程内加入请求 (" + sid + ")"
+				a.pendingToast = "已发送进程内加入请求 (" + displayID + ")"
 				a.invalidate()
 				return
 			}
 			if errors.Is(err, gamejoin.ErrBridgeUnavailable) {
 				a.bridgeReady = false
 				if a.focusGame != nil && a.focusGame() {
-					a.pendingToast = "未检测到游戏内插件，已复制会话 ID (" + sid + ") 并切回游戏"
-				} else if a.openURL != nil {
-					uri := "steam://run/881020//+connect_lobby%20" + sid
+					a.pendingToast = "未检测到游戏内插件，已复制会话 ID (" + displayID + ") 并切回游戏"
+				} else if a.openURL != nil && target.SessionID != "" {
+					uri := "steam://run/881020//+connect_lobby%20" + target.SessionID
 					_ = a.openURL(uri)
-					a.pendingToast = "游戏未运行，已复制会话 ID (" + sid + ") 并尝试通过 Steam 启动"
+					a.pendingToast = "游戏未运行，已复制会话 ID (" + displayID + ") 并尝试通过 Steam 启动"
 				} else {
-					a.pendingToast = "未检测到游戏内插件，已复制会话 ID: " + sid
+					a.pendingToast = "未检测到游戏内插件，已复制会话 ID: " + displayID
 				}
 				a.invalidate()
 				return
@@ -824,8 +982,15 @@ func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 }
 
 func pill(c *ui.Context, text string, bg, fg ui.Color) {
-	ui.Box(c).Background(bg).Padding(2, 7).Radius(9).Children(func() {
-		ui.Text(c, text).FontSize(11).Bold().TextColor(fg).SingleLine()
+	pillScaled(c, text, bg, fg, 11)
+}
+
+func pillScaled(c *ui.Context, text string, bg, fg ui.Color, fontSize float32) {
+	padV := float32(math.Max(2, math.Round(float64(fontSize)*0.18)))
+	padH := float32(math.Max(6, math.Round(float64(fontSize)*0.62)))
+	radius := float32(math.Max(7, math.Round(float64(fontSize)*0.78)))
+	ui.Box(c).Background(bg).Padding(padV, padH).Radius(radius).Children(func() {
+		ui.Text(c, text).FontSize(fontSize).Bold().TextColor(fg).SingleLine()
 	})
 }
 
