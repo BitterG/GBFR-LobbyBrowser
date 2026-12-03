@@ -1,0 +1,92 @@
+package uiapp
+
+import (
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"gbfr-lobby-browser/internal/playfab"
+)
+
+func sampleLobbies() []playfab.Lobby {
+	return []playfab.Lobby{
+		{
+			LobbyID:         "lobby-open-steam",
+			SessionID:       "AAAABBBBCCCCDDDD",
+			CurrentPlayers:  2,
+			MaxPlayers:      4,
+			MembershipLock:  "Unlocked",
+			IsQuestMatch:    true,
+			QuestID:         4223776,
+			QuestHex:        "407320",
+			QuestName:       "终末的幻象",
+			DifficultyLabel: "PROUD",
+			Level:           100,
+			Power:           34500,
+			Region:          1,
+			RegionLabel:     "日本",
+			LeaderName:      "Gran",
+			LeaderPlatform:  1,
+			PlatformLabel:   "Steam",
+		},
+		{
+			LobbyID:         "lobby-locked-ps5",
+			SessionID:       "1111222233334444",
+			CurrentPlayers:  3,
+			MaxPlayers:      4,
+			MembershipLock:  "Locked",
+			IsLocked:        true,
+			InProgress:      true,
+			IsQuestMatch:    true,
+			QuestID:         4240148,
+			QuestHex:        "40B314",
+			QuestName:       "任务 #40B314",
+			DifficultyLabel: "ER · R11",
+			Level:           110,
+			Power:           45000,
+			Region:          0,
+			RegionLabel:     "全区/不限",
+			LeaderName:      "Djeeta",
+			LeaderPlatform:  3,
+			PlatformLabel:   "PS5",
+		},
+	}
+}
+
+func TestAppViewFiltersAndCopy(t *testing.T) {
+	var copied string
+	app := NewAppState(AppOptions{
+		CopyFn: func(s string) { copied = s },
+	})
+	app.SetLobbies(sampleLobbies(), 293)
+
+	if len(app.viewLobbies) != 1 || app.viewLobbies[0].SessionID != "AAAABBBBCCCCDDDD" {
+		t.Fatalf("expected only unlocked lobby by default, got %+v", app.viewLobbies)
+	}
+
+	tester := ui.NewTester(app.View, 1220, 760)
+	if !tester.HasText("联机大厅搜索器") {
+		t.Fatalf("expected header title to render")
+	}
+	if !tester.HasText("终末的幻象") {
+		t.Fatalf("expected quest name in table")
+	}
+	if err := tester.Click("复制 ID"); err != nil {
+		t.Fatalf("click copy button failed: %v", err)
+	}
+	if copied != "AAAABBBBCCCCDDDD" {
+		t.Fatalf("copied = %q, want AAAABBBBCCCCDDDD", copied)
+	}
+
+	// Toggle off "仅可加入(未锁)" to reveal locked PS5 lobby
+	if err := tester.Click("仅可加入(未锁)"); err != nil {
+		t.Fatalf("click filter checkbox failed: %v", err)
+	}
+	tester.Frame()
+	if len(app.viewLobbies) != 2 {
+		t.Fatalf("expected 2 lobbies after unlocking filter, got %d", len(app.viewLobbies))
+	}
+	if !tester.HasText("Djeeta") {
+		t.Fatalf("expected PS5 host Djeeta to appear")
+	}
+}

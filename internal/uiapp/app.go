@@ -1,0 +1,686 @@
+package uiapp
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"gbfr-lobby-browser/internal/playfab"
+)
+
+// LobbyFetcher retrieves live GBFR lobbies and exposes the active PlayFab Title ID.
+type LobbyFetcher interface {
+	FetchLobbies(ctx context.Context) (*playfab.SearchResult, error)
+	TitleID() string
+}
+
+// AppOptions configures AppState dependencies and platform hooks.
+type AppOptions struct {
+	Fetcher LobbyFetcher
+	SteamID uint64
+	CopyFn  func(string)
+	OpenURL func(string) error
+}
+
+var regionOptions = []string{
+	"全部地区",
+	"全区/不限",
+	"日本",
+	"亚洲",
+	"北美",
+	"欧洲",
+	"其他",
+}
+
+// AppState holds the UI state and coordinates background PlayFab queries.
+type AppState struct {
+	win     *mygo.Window
+	fetcher LobbyFetcher
+	steamID uint64
+	copyFn  func(string)
+	openURL func(string) error
+	theme   *ui.Theme
+
+	loading      bool
+	errText      string
+	totalMatched int
+	lastUpdated  time.Time
+	titleID      string
+
+	allLobbies  []playfab.Lobby
+	viewLobbies []playfab.Lobby
+
+	// Filters
+	searchQuery    string
+	roomMode       int // 0=全部, 1=任务匹配, 2=自由大厅
+	platSteam      bool
+	platPS5        bool
+	platPS4        bool
+	regionFilter   string
+	onlyUnlocked   bool
+	onlyNoPassword bool
+	hideFull       bool
+	autoRefresh    bool
+
+	tableState  ui.ListState
+	selectedIdx int
+	sortOrder   ui.SortOrder
+
+	stopAuto chan struct{}
+	closed   atomic.Bool
+}
+
+// NewAppState initializes the application UI state with sensible defaults.
+func NewAppState(opts AppOptions) *AppState {
+	titleID := playfab.DefaultTitleID
+	if opts.Fetcher != nil && opts.Fetcher.TitleID() != "" {
+		titleID = opts.Fetcher.TitleID()
+	}
+	copyFn := opts.CopyFn
+	if copyFn == nil {
+		copyFn = func(s string) { mygo.Clipboard.WriteText(s) }
+	}
+	a := &AppState{
+		fetcher:        opts.Fetcher,
+		steamID:        opts.SteamID,
+		copyFn:         copyFn,
+		openURL:        opts.OpenURL,
+		theme:          GBFRTheme(),
+		titleID:        titleID,
+		platSteam:      true,
+		platPS5:        true,
+		platPS4:        true,
+		regionFilter:   "全部地区",
+		onlyUnlocked:   true,
+		onlyNoPassword: true,
+		hideFull:       true,
+		selectedIdx:    -1,
+		sortOrder:      ui.SortOrder{Column: "players", Descending: true},
+		stopAuto:       make(chan struct{}),
+	}
+	a.tableState.Key = func(row int) any {
+		if row >= 0 && row < len(a.viewLobbies) {
+			return a.viewLobbies[row].LobbyID
+		}
+		return row
+	}
+	a.tableState.Label = func(row int) string {
+		if row >= 0 && row < len(a.viewLobbies) {
+			return a.viewLobbies[row].QuestName
+		}
+		return ""
+	}
+	a.tableState.Selected = &a.selectedIdx
+	a.tableState.Sort = &a.sortOrder
+	a.tableState.RowHeight = 36
+	return a
+}
+
+// SetWindow attaches the host mygo Window for thread-safe invalidation.
+func (a *AppState) SetWindow(w *mygo.Window) {
+	a.win = w
+}
+
+func (a *AppState) invalidate() {
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+}
+
+// SetLobbies replaces the current lobby snapshot (for tests or initial data) and applies filters.
+func (a *AppState) SetLobbies(lobbies []playfab.Lobby, totalMatched int) {
+	a.allLobbies = append([]playfab.Lobby(nil), lobbies...)
+	a.totalMatched = totalMatched
+	a.lastUpdated = time.Now()
+	a.ApplyFilters()
+}
+
+// StartAutoRefreshLoop runs a background 15s ticker that refreshes when autoRefresh is enabled.
+func (a *AppState) StartAutoRefreshLoop() {
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-a.stopAuto:
+				return
+			case <-ticker.C:
+				if a.closed.Load() {
+					return
+				}
+				mygo.RunOnMain(func() {
+					if a.autoRefresh && !a.loading {
+						a.Refresh()
+					}
+				})
+			}
+		}
+	}()
+}
+
+// Shutdown stops background loops.
+func (a *AppState) Shutdown() {
+	if a.closed.CompareAndSwap(false, true) {
+		close(a.stopAuto)
+	}
+}
+
+// Refresh starts an asynchronous PlayFab lobby fetch. Must be called on the main thread.
+func (a *AppState) Refresh() {
+	if a.loading || a.fetcher == nil {
+		return
+	}
+	a.loading = true
+	a.errText = ""
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		res, err := a.fetcher.FetchLobbies(ctx)
+		if a.closed.Load() {
+			return
+		}
+		mygo.RunOnMain(func() {
+			a.loading = false
+			a.titleID = a.fetcher.TitleID()
+			if err != nil {
+				a.errText = err.Error()
+				a.invalidate()
+				return
+			}
+			a.errText = ""
+			a.allLobbies = res.Lobbies
+			a.totalMatched = res.TotalMatched
+			a.lastUpdated = res.FetchedAt
+			a.ApplyFilters()
+			a.invalidate()
+		})
+	}()
+}
+
+// ApplyFilters filters allLobbies into viewLobbies and applies current sorting.
+func (a *AppState) ApplyFilters() {
+	var selectedID string
+	if a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
+		selectedID = a.viewLobbies[a.selectedIdx].LobbyID
+	}
+
+	q := strings.ToLower(strings.TrimSpace(a.searchQuery))
+	out := make([]playfab.Lobby, 0, len(a.allLobbies))
+
+	for _, lb := range a.allLobbies {
+		if a.roomMode == 1 && !lb.IsQuestMatch {
+			continue
+		}
+		if a.roomMode == 2 && lb.IsQuestMatch {
+			continue
+		}
+		if a.onlyUnlocked && (lb.IsLocked || lb.InProgress) {
+			continue
+		}
+		if a.onlyNoPassword && lb.HasPassword {
+			continue
+		}
+		if a.hideFull && lb.MaxPlayers > 0 && lb.CurrentPlayers >= lb.MaxPlayers {
+			continue
+		}
+		if !a.platformAllowed(lb.LeaderPlatform) {
+			continue
+		}
+		if !a.regionAllowed(lb.RegionLabel) {
+			continue
+		}
+		if q != "" && !matchesQuery(lb, q) {
+			continue
+		}
+		out = append(out, lb)
+	}
+
+	a.sortLobbies(out)
+	a.viewLobbies = out
+
+	a.selectedIdx = -1
+	if selectedID != "" {
+		for i, lb := range out {
+			if lb.LobbyID == selectedID {
+				a.selectedIdx = i
+				break
+			}
+		}
+	}
+}
+
+func (a *AppState) platformAllowed(p int) bool {
+	switch p {
+	case 1:
+		return a.platSteam
+	case 3:
+		return a.platPS5
+	case 2:
+		return a.platPS4
+	default:
+		// Keep unknown/Xbox rooms visible unless all 3 platforms are unchecked.
+		return a.platSteam || a.platPS5 || a.platPS4
+	}
+}
+
+func (a *AppState) regionAllowed(label string) bool {
+	switch a.regionFilter {
+	case "", "全部地区":
+		return true
+	case "其他":
+		return label != "全区/不限" && label != "日本" && label != "亚洲" && label != "北美" && label != "欧洲"
+	default:
+		return label == a.regionFilter
+	}
+}
+
+func matchesQuery(lb playfab.Lobby, q string) bool {
+	fields := []string{
+		lb.QuestName,
+		lb.QuestHex,
+		lb.DifficultyLabel,
+		lb.LeaderName,
+		lb.LeaderUserName,
+		lb.SessionID,
+		lb.PlatformLabel,
+		lb.RegionLabel,
+	}
+	for _, f := range fields {
+		if strings.Contains(strings.ToLower(f), q) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *AppState) sortLobbies(list []playfab.Lobby) {
+	col := a.sortOrder.Column
+	desc := a.sortOrder.Descending
+	sort.SliceStable(list, func(i, j int) bool {
+		x, y := list[i], list[j]
+		var cmp int
+		switch col {
+		case "type":
+			cmp = boolCmp(x.IsQuestMatch, y.IsQuestMatch)
+		case "quest":
+			cmp = strings.Compare(x.QuestName, y.QuestName)
+		case "power":
+			if x.Power != y.Power {
+				cmp = intCmp(x.Power, y.Power)
+			} else {
+				cmp = intCmp(x.Level, y.Level)
+			}
+		case "players":
+			cmp = intCmp(x.CurrentPlayers, y.CurrentPlayers)
+		case "status":
+			cmp = intCmp(statusRank(x), statusRank(y))
+		case "platform":
+			cmp = strings.Compare(x.PlatformLabel, y.PlatformLabel)
+		case "leader":
+			cmp = strings.Compare(x.LeaderName, y.LeaderName)
+		default:
+			cmp = intCmp(x.CurrentPlayers, y.CurrentPlayers)
+		}
+		if cmp == 0 {
+			cmp = strings.Compare(x.SessionID, y.SessionID)
+		}
+		if desc {
+			return cmp > 0
+		}
+		return cmp < 0
+	})
+}
+
+func statusRank(lb playfab.Lobby) int {
+	if lb.IsLocked || lb.InProgress {
+		return 2
+	}
+	if lb.HasPassword {
+		return 1
+	}
+	return 0
+}
+
+func intCmp(a, b int) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+func boolCmp(a, b bool) int {
+	if a == b {
+		return 0
+	}
+	if a {
+		return 1
+	}
+	return -1
+}
+
+// View renders the entire native GBFR Lobby Browser UI on each frame.
+func (a *AppState) View(c *ui.Context) {
+	c.SetTheme(a.theme)
+
+	if c.Shortcut(0, ui.KeyF5) {
+		a.Refresh()
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyC) && a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
+		a.copySession(c, a.viewLobbies[a.selectedIdx])
+	}
+
+	ui.Column(c).Fill().Background(ColWindowBg).Children(func() {
+		a.renderHeader(c)
+		// Subtle gold hairline separator
+		ui.Box(c).Height(1).Background(ColGoldDim)
+		a.renderFilters(c)
+		ui.Box(c).Height(1).Background(ColBorder)
+
+		if a.errText != "" {
+			a.renderErrorBanner(c)
+		}
+
+		a.renderTable(c)
+
+		ui.Box(c).Height(1).Background(ColGoldDim)
+		a.renderFooter(c)
+	})
+}
+
+func (a *AppState) renderHeader(c *ui.Context) {
+	ui.Row(c).Background(ColHeaderBg).Padding(12, 18).Gap(12).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Gap(2).Children(func() {
+			ui.Text(c, "GRANBLUE FANTASY: Relink").FontSize(11).Bold().TextColor(ColGold)
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "联机大厅搜索器").FontSize(18).Bold().TextColor(ColIvory)
+				a.renderStatusPill(c)
+			})
+		})
+
+		ui.Spacer(c)
+
+		if ui.SearchField(c, &a.searchQuery).Placeholder("搜索任务 / 房主 / 会话ID…").Label("搜索房间").Width(240).Changed() {
+			a.ApplyFilters()
+		}
+
+		ui.Checkbox(c, &a.autoRefresh, "自动刷新 15s")
+
+		if a.loading {
+			ui.Spinner(c).Label("正在刷新")
+		}
+
+		btnLabel := "刷新 (F5)"
+		if a.loading {
+			btnLabel = "查询中…"
+		}
+		if ui.PrimaryButton(c, btnLabel).Disabled(a.loading).Clicked() {
+			a.Refresh()
+		}
+	})
+}
+
+func (a *AppState) renderStatusPill(c *ui.Context) {
+	var text string
+	bg := ColPanelBg
+	fg := ColSilver
+	if a.loading {
+		text = fmt.Sprintf("正在连接 PlayFab %s…", a.titleID)
+		fg = ColGoldSoft
+	} else if a.errText != "" {
+		text = "连接失败"
+		bg = ColErrBg
+		fg = ColErrText
+	} else if !a.lastUpdated.IsZero() {
+		text = fmt.Sprintf("PlayFab %s · 全服 %d 房 · 显示 %d 房 · %s",
+			a.titleID, a.totalMatched, len(a.viewLobbies), a.lastUpdated.Format("15:04:05"))
+		bg = ColOpenBg
+		fg = ColOpenText
+	} else {
+		text = fmt.Sprintf("PlayFab %s · 准备就绪", a.titleID)
+	}
+	pill(c, text, bg, fg)
+}
+
+func (a *AppState) renderFilters(c *ui.Context) {
+	ui.Row(c).Background(ColPanelBg).Padding(8, 18).Gap(14).Wrap().AlignItems(ui.Center).Children(func() {
+		if ui.Segmented(c, &a.roomMode, "全部房间", "任务匹配", "自由大厅").Label("房间类型").Changed() {
+			a.ApplyFilters()
+		}
+
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "平台:").FontSize(12).TextColor(ColSilver)
+			if ui.Checkbox(c, &a.platSteam, "Steam").Changed() {
+				a.ApplyFilters()
+			}
+			if ui.Checkbox(c, &a.platPS5, "PS5").Changed() {
+				a.ApplyFilters()
+			}
+			if ui.Checkbox(c, &a.platPS4, "PS4").Changed() {
+				a.ApplyFilters()
+			}
+		})
+
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "地区:").FontSize(12).TextColor(ColSilver)
+			if ui.Select(c, &a.regionFilter, regionOptions).Label("地区筛选").Width(116).Changed() {
+				a.ApplyFilters()
+			}
+		})
+
+		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
+			if ui.Checkbox(c, &a.onlyUnlocked, "仅可加入(未锁)").Changed() {
+				a.ApplyFilters()
+			}
+			if ui.Checkbox(c, &a.onlyNoPassword, "仅无密码").Changed() {
+				a.ApplyFilters()
+			}
+			if ui.Checkbox(c, &a.hideFull, "隐藏满员").Changed() {
+				a.ApplyFilters()
+			}
+		})
+	})
+}
+
+func (a *AppState) renderErrorBanner(c *ui.Context) {
+	ui.Row(c).Background(ColErrBg).Border(1, ColErrBorder).Padding(8, 16).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "查询失败: "+a.errText).FontSize(12).TextColor(ColErrText).Grow(1)
+		if ui.Button(c, "重试").Clicked() {
+			a.Refresh()
+		}
+	})
+}
+
+func (a *AppState) renderTable(c *ui.Context) {
+	if len(a.viewLobbies) == 0 {
+		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
+			if a.loading {
+				ui.Spinner(c).Label("正在拉取全服房间")
+				ui.Text(c, "正在从 PlayFab 获取实时大厅列表…").FontSize(14).TextColor(ColSilver)
+			} else if len(a.allLobbies) == 0 {
+				ui.Text(c, "暂无房间数据").FontSize(15).Bold().TextColor(ColIvory)
+				ui.Text(c, "请确认 Steam 客户端已启动并登录，然后点击右上角「刷新 (F5)」").FontSize(12).TextColor(ColSilver)
+			} else {
+				ui.Text(c, "没有符合当前筛选条件的房间").FontSize(15).Bold().TextColor(ColIvory)
+				ui.Text(c, "可尝试取消「仅可加入(未锁)」或放宽地区 / 关键词筛选").FontSize(12).TextColor(ColSilver)
+			}
+		})
+		return
+	}
+
+	cols := []ui.TableColumn{
+		{Title: "类型", ID: "type", Width: 84, Sortable: true},
+		{Title: "任务 / 房态", ID: "quest", MinWidth: 220, Sortable: true},
+		{Title: "难度 / 战力", ID: "power", Width: 148, Sortable: true},
+		{Title: "人数", ID: "players", Width: 68, Align: ui.Center, Sortable: true},
+		{Title: "状态", ID: "status", Width: 96, Sortable: true},
+		{Title: "平台", ID: "platform", Width: 76, Sortable: true},
+		{Title: "房主", ID: "leader", Width: 156, Sortable: true},
+		{Title: "会话 ID", ID: "session", Width: 168},
+		{Title: "操作", ID: "action", Width: 96, Fixed: true, Align: ui.Center},
+	}
+
+	tbl := ui.Table(c, &a.tableState, cols, len(a.viewLobbies), func(row, col int) {
+		lb := a.viewLobbies[row]
+		switch col {
+		case 0:
+			if lb.IsQuestMatch {
+				pill(c, "任务匹配", ColTypeQuestBg, ColTypeQuestText)
+			} else {
+				pill(c, "自由大厅", ColTypeFreeBg, ColTypeFreeText)
+			}
+		case 1:
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, lb.QuestName).SingleLine().TextColor(ColIvory).Grow(1)
+				if lb.QuestHex != "" {
+					ui.Text(c, "#"+lb.QuestHex).FontSize(11).TextColor(ColSilver).SingleLine()
+				}
+			})
+		case 2:
+			rBg, rFg := rankColors(lb.DifficultyLabel)
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				pill(c, lb.DifficultyLabel, rBg, rFg)
+				if lb.Power > 0 {
+					ui.Textf(c, "%d", lb.Power).FontSize(12).TextColor(ColSilver).SingleLine()
+				} else if lb.Level > 0 {
+					ui.Textf(c, "Lv.%d", lb.Level).FontSize(12).TextColor(ColSilver).SingleLine()
+				}
+			})
+		case 3:
+			pCol := ColIvory
+			if lb.MaxPlayers > 0 && lb.CurrentPlayers >= lb.MaxPlayers {
+				pCol = ColLockText
+			} else if lb.CurrentPlayers < lb.MaxPlayers {
+				pCol = ColOpenText
+			}
+			ui.Textf(c, "%d/%d", lb.CurrentPlayers, lb.MaxPlayers).Bold().TextColor(pCol).SingleLine()
+		case 4:
+			switch {
+			case lb.IsLocked || lb.InProgress:
+				pill(c, "锁定/进行中", ColLockBg, ColLockText)
+			case lb.HasPassword:
+				pill(c, "需密码", ColPassBg, ColPassText)
+			default:
+				pill(c, "可加入", ColOpenBg, ColOpenText)
+			}
+		case 5:
+			pBg, pFg := platformColors(lb.LeaderPlatform)
+			pill(c, lb.PlatformLabel, pBg, pFg)
+		case 6:
+			ui.Text(c, lb.LeaderName).SingleLine().TextColor(ColIvory)
+		case 7:
+			ui.Text(c, lb.SessionID).SingleLine().FontSize(12).TextColor(ColGoldSoft)
+		case 8:
+			if ui.Button(c.Key("copy-"+lb.LobbyID), "复制 ID").Clicked() {
+				a.copySession(c, lb)
+			}
+		}
+	}).Grow(1)
+
+	if tbl.Changed() {
+		a.ApplyFilters()
+	}
+	if tbl.Submitted() && a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
+		a.copySession(c, a.viewLobbies[a.selectedIdx])
+	}
+}
+
+func (a *AppState) renderFooter(c *ui.Context) {
+	ui.Row(c).Background(ColHeaderBg).Padding(10, 18).Gap(12).AlignItems(ui.Center).Children(func() {
+		if a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
+			lb := a.viewLobbies[a.selectedIdx]
+			ui.Column(c).Gap(2).Grow(1).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, lb.QuestName).Bold().FontSize(14).TextColor(ColGoldSoft).SingleLine()
+					if lb.QuestHex != "" {
+						ui.Text(c, "#"+lb.QuestHex).FontSize(12).TextColor(ColSilver)
+					}
+					ui.Textf(c, "· 会话ID: %s", lb.SessionID).FontSize(12).TextColor(ColIvory).SingleLine()
+				})
+				ui.Textf(c, "房主: %s (%s) · 地区: %s · 人数: %d/%d · 等级/战力: Lv.%d / %d",
+					lb.LeaderName, lb.PlatformLabel, lb.RegionLabel,
+					lb.CurrentPlayers, lb.MaxPlayers, lb.Level, lb.Power).
+					FontSize(12).TextColor(ColSilver).SingleLine()
+			})
+
+			if ui.PrimaryButton(c, "复制会话 ID").Clicked() {
+				a.copySession(c, lb)
+			}
+			if ui.Button(c, "Steam 唤起加入").Clicked() {
+				a.joinViaSteam(c, lb)
+			}
+		} else {
+			ui.Text(c, "提示：点击「复制 ID」或双击房间行，切回游戏在任务柜台 →「搜索联机队伍」→「输入会话 ID」粘贴即可进房（支持 Steam / PS 跨平台）").
+				FontSize(12).TextColor(ColSilver).Grow(1)
+		}
+	})
+}
+
+func (a *AppState) copySession(c *ui.Context, lb playfab.Lobby) {
+	if lb.SessionID == "" {
+		c.Toast("该房间没有可用的会话 ID")
+		return
+	}
+	if a.copyFn != nil {
+		a.copyFn(lb.SessionID)
+	}
+	c.Toast("已复制会话 ID: " + lb.SessionID + "（在游戏内任务柜台粘贴加入）")
+}
+
+func (a *AppState) joinViaSteam(c *ui.Context, lb playfab.Lobby) {
+	if lb.SessionID != "" && a.copyFn != nil {
+		a.copyFn(lb.SessionID)
+	}
+	if lb.LobbyID == "" || a.openURL == nil {
+		c.Toast("已复制会话 ID: " + lb.SessionID)
+		return
+	}
+	uri := "steam://run/881020//+connect_lobby%20" + lb.LobbyID
+	if err := a.openURL(uri); err != nil {
+		c.Toast("已复制会话 ID: " + lb.SessionID + "（Steam 唤起失败: " + err.Error() + "）")
+		return
+	}
+	c.Toast("已触发 Steam 加入并同时复制会话 ID: " + lb.SessionID)
+}
+
+func pill(c *ui.Context, text string, bg, fg ui.Color) {
+	ui.Box(c).Background(bg).Padding(2, 7).Radius(9).Children(func() {
+		ui.Text(c, text).FontSize(11).Bold().TextColor(fg).SingleLine()
+	})
+}
+
+func platformColors(p int) (ui.Color, ui.Color) {
+	switch p {
+	case 1:
+		return ColSteamBg, ColSteamText
+	case 3:
+		return ColPS5Bg, ColPS5Text
+	case 2:
+		return ColPS4Bg, ColPS4Text
+	default:
+		return ColTypeQuestBg, ColTypeQuestText
+	}
+}
+
+func rankColors(label string) (ui.Color, ui.Color) {
+	switch {
+	case label == "PROUD" || strings.HasPrefix(label, "ER"):
+		return ColRankProudBg, ColRankProudText
+	case label == "MANIAC":
+		return ColRankManiacBg, ColRankManiacTxt
+	case label == "EXTREME" || label == "VERY HARD":
+		return ColRankHighBg, ColRankHighText
+	default:
+		return ColRankNormBg, ColRankNormText
+	}
+}

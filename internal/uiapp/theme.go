@@ -1,0 +1,81 @@
+package uiapp
+
+import "github.com/egoist/mygo/ui"
+
+// Granblue Fantasy: Relink inspired color palette (Celestial Deep Navy + Antique Gold + Ivory).
+var (
+	ColWindowBg = ui.Hex("#0D1726")
+	ColHeaderBg = ui.Hex("#09111E")
+	ColPanelBg  = ui.Hex("#132034")
+	ColCardBg   = ui.Hex("#16253C")
+	ColBorder   = ui.Hex("#394F70")
+
+	ColGold     = ui.Hex("#D4AF5A")
+	ColGoldSoft = ui.Hex("#E7C776")
+	ColGoldDim  = ui.Hex("#7D6635")
+	ColIvory    = ui.Hex("#F3EFE6")
+	ColSilver   = ui.Hex("#93AAC7")
+	ColAzure    = ui.Hex("#5EB5F7")
+
+	ColOpenBg   = ui.Hex("#163C2E")
+	ColOpenText = ui.Hex("#58D69B")
+	ColLockBg   = ui.Hex("#3E1F25")
+	ColLockText = ui.Hex("#F08A8A")
+	ColPassBg   = ui.Hex("#3D3118")
+	ColPassText = ui.Hex("#E8C168")
+
+	ColSteamBg   = ui.Hex("#17324D")
+	ColSteamText = ui.Hex("#7CC7FF")
+	ColPS5Bg     = ui.Hex("#1E2B57")
+	ColPS5Text   = ui.Hex("#9EB6FF")
+	ColPS4Bg     = ui.Hex("#232B47")
+	ColPS4Text   = ui.Hex("#A3B4E8")
+
+	ColTypeQuestBg   = ui.Hex("#273046")
+	ColTypeQuestText = ui.Hex("#D9E4F5")
+	ColTypeFreeBg    = ui.Hex("#2E2844")
+	ColTypeFreeText  = ui.Hex("#CBB8F5")
+
+	ColRankProudBg   = ui.Hex("#423315")
+	ColRankProudText = ui.Hex("#F2CE74")
+	ColRankManiacBg  = ui.Hex("#3D2124")
+	ColRankManiacTxt = ui.Hex("#F59D9D")
+	ColRankHighBg    = ui.Hex("#1B364D")
+	ColRankHighText  = ui.Hex("#8CCDF7")
+	ColRankNormBg    = ui.Hex("#223246")
+	ColRankNormText  = ui.Hex("#B8C7DB")
+
+	ColErrBg     = ui.Hex("#2E171B")
+	ColErrBorder = ui.Hex("#8A3840")
+	ColErrText   = ui.Hex("#FFB3B3")
+)
+
+// GBFRTheme returns a customized dark ui.Theme styled after Granblue Fantasy: Relink.
+func GBFRTheme() *ui.Theme {
+	t := ui.DarkTheme()
+	t.Dark = true
+	t.Background = ColWindowBg
+	t.Surface = ColCardBg
+	t.SurfaceHover = ui.Hex("#1F3352")
+	t.SurfacePressed = ui.Hex("#284268")
+	t.Border = ColBorder
+	t.Text = ColIvory
+	t.TextMuted = ColSilver
+	t.Accent = ColGold
+	t.AccentHover = ColGoldSoft
+	t.AccentPressed = ui.Hex("#B58E3B")
+	t.AccentText = ui.Hex("#111824")
+	t.InactiveAccent = ui.Hex("#A88B49")
+	t.Focus = ColAzure
+	t.Success = ui.Hex("#4DC48B")
+	t.Warning = ui.Hex("#E8B04A")
+	t.Danger = ui.Hex("#E05A5A")
+	t.Selection = ui.RGBA(212, 175, 90, 0.25)
+	t.Inverse = ColGoldSoft
+	t.InverseText = ui.Hex("#111824")
+	t.Scrollbar = ui.RGBA(147, 170, 199, 0.45)
+	t.Radius = 6
+	t.Spacing = 4
+	t.FontSize = 13
+	return t
+}
