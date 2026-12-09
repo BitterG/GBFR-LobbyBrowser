@@ -522,7 +522,7 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string, bgAlpha,
 	if snap == nil || !snap.OK || !snap.PartyHooked || snap.ConnectionState == "plugin_unready" {
 		ui.Column(c).Center().Padding(14, 16).Gap(6).Children(func() {
 			ui.Text(c, "未加载插件").FontSize(a.fontSize(0)).Bold().TextColor(fgCol(ColGoldSoft))
-			ui.Text(c, "请先启动游戏并加载 plugin\\xinput9_1_0.dll").
+			ui.Text(c, "启动游戏后将自动部署并接入内置直连插件（无需手动放置 DLL）").
 				FontSize(a.fontSize(-1)).TextColor(fgCol(ColSilver))
 		})
 		return

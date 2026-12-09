@@ -201,9 +201,10 @@ type AppState struct {
 	lastUpdated   time.Time
 	titleID       string
 	cooldownUntil time.Time
-	bridgeReady   bool
-	bridgeChecked bool
-	pendingToast  string
+	bridgeReady      bool
+	bridgeChecked    bool
+	bgBridgeChecking atomic.Bool
+	pendingToast     string
 
 	allLobbies  []playfab.Lobby
 	viewLobbies []playfab.Lobby
@@ -659,6 +660,7 @@ func (a *AppState) StartAutoRefreshLoop() {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
 		ticks := 0
+		bridgeTicks := 0
 		wasCooling := false
 		for {
 			select {
@@ -669,15 +671,20 @@ func (a *AppState) StartAutoRefreshLoop() {
 					return
 				}
 				ticks++
+				bridgeTicks++
 				runRefresh := ticks >= 30
 				if runRefresh {
 					ticks = 0
 				}
+				bt := bridgeTicks
 				a.runOnMain(func() {
 					cd := a.cooldownSeconds()
 					if cd > 0 || wasCooling {
 						wasCooling = cd > 0
 						a.invalidate()
+					}
+					if (!a.bridgeReady && bt%3 == 0) || (a.bridgeReady && bt%10 == 0) {
+						a.checkBridgeIfIdle()
 					}
 					if a.syncPending && !a.loading && cd == 0 && !time.Now().Before(a.syncDueAt) {
 						a.syncPending = false
@@ -715,7 +722,7 @@ func (a *AppState) CheckBridge() {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		st, err := a.bridge.CheckHealth(ctx)
 		if a.closed.Load() {
@@ -726,6 +733,31 @@ func (a *AppState) CheckBridge() {
 			a.bridgeChecked = true
 			a.bridgeReady = ready
 			a.invalidate()
+		})
+	}()
+}
+
+// checkBridgeIfIdle performs a non-overlapping periodic bridge check from StartAutoRefreshLoop.
+func (a *AppState) checkBridgeIfIdle() {
+	if a.bridge == nil || !a.bgBridgeChecking.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.bgBridgeChecking.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st, err := a.bridge.CheckHealth(ctx)
+		if a.closed.Load() {
+			return
+		}
+		ready := err == nil && st != nil && st.OK && st.Ready && st.HasHook
+		a.runOnMain(func() {
+			changed := !a.bridgeChecked || a.bridgeReady != ready
+			a.bridgeChecked = true
+			a.bridgeReady = ready
+			if changed {
+				a.invalidate()
+			}
 		})
 	}()
 }
@@ -1476,9 +1508,9 @@ func (a *AppState) renderBridgePill(c *ui.Context, short bool) {
 		pillScaled(c, label, ColOpenBg, ColOpenText, a.fontSize(-2))
 		return
 	}
-	label := "未加载进程内插件"
+	label := "等待游戏启动（自动接入）"
 	if short {
-		label = "未载插件"
+		label = "等待游戏"
 	}
 	pillScaled(c, label, ColPanelBg, ColSilver, a.fontSize(-2))
 }
@@ -1885,10 +1917,10 @@ func (a *AppState) renderFooter(c *ui.Context) {
 				a.copySession(c, lb)
 			}
 		} else if compact {
-			ui.Text(c, "提示：加载 plugin\\xinput9_1_0.dll 后点击「加入」或双击房间即可直连进房").
+			ui.Text(c, "提示：内置插件会自动接入游戏，启动游戏后点击「加入」或双击房间即可直连进房").
 				FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine().Ellipsis("…").Grow(1).MinWidth(120)
 		} else {
-			ui.Text(c, "提示：在游戏内加载 plugin\\xinput9_1_0.dll 后，点击「加入」或双击房间即可直接在游戏进程内进入自由大厅或任务匹配房间").
+			ui.Text(c, "提示：内置直连插件会自动部署并接入游戏进程（无需手动放置 DLL），点击「加入」或双击房间即可一键进房").
 				FontSize(a.fontSize(-1)).TextColor(ColSilver).Grow(1).MinWidth(180 * a.fontScale())
 		}
 
@@ -1982,7 +2014,7 @@ func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 	}
 
 	go func() {
-		timeout := 3 * time.Second
+		timeout := 4500 * time.Millisecond
 		if target.IsQuestMatch {
 			timeout = 25 * time.Second
 		}

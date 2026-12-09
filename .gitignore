@@ -1,6 +1,7 @@
 *.exe
 *.exe~
 *.dll
+!plugin/xinput9_1_0.dll
 *.bak
 *.log
 *.tmp

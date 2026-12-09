@@ -596,8 +596,8 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 	if !tester.HasText("GBFR 网络监控") || !tester.HasText("未加载插件") {
 		t.Fatalf("expected plugin_unready state to render")
 	}
-	if !tester.HasText(`plugin\xinput9_1_0.dll`) {
-		t.Fatalf("expected plugin_unready hint to reference plugin\\xinput9_1_0.dll")
+	if !tester.HasText("自动部署") {
+		t.Fatalf("expected plugin_unready hint to explain automatic built-in plugin deployment")
 	}
 	if tester.HasText("gbfr_join_bridge.dll") {
 		t.Fatalf("unexpected stale reference to gbfr_join_bridge.dll")

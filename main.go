@@ -20,9 +20,21 @@ import (
 )
 
 func main() {
+	origUsage := flag.Usage
+	flag.Usage = func() {
+		attachParentConsole()
+		origUsage()
+	}
+
 	probe := flag.Bool("probe", false, "headless probe: fetch live GBFR lobbies and print summary to stdout")
 	bridgeCheck := flag.Bool("bridge-check", false, "check whether the in-process gbfr_join_bridge.dll endpoint is reachable")
 	flag.Parse()
+
+	if *bridgeCheck || *probe {
+		attachParentConsole()
+	} else {
+		silenceInvalidStdStreams()
+	}
 
 	if *bridgeCheck {
 		if err := runBridgeCheck(); err != nil {
@@ -53,6 +65,8 @@ func main() {
 
 	pfClient := playfab.NewClient(playfab.DefaultTitleID, steamClient)
 	bridgeClient := gamejoin.NewClient("")
+	bridgeClient.EnableAutoBootstrap(embeddedXInputDLL, embeddedBridgeBuild)
+	go bridgeClient.PredeployBridgeDLL()
 	adapter := &bridgeAdapter{client: bridgeClient}
 	appState := uiapp.NewAppState(uiapp.AppOptions{
 		Fetcher:   pfClient,
@@ -145,7 +159,8 @@ func main() {
 	})
 
 	if err := mygo.App.Run(); err != nil {
-		log.Fatal(err)
+		log.Printf("app run error: %v", err)
+		os.Exit(1)
 	}
 }
 
@@ -208,9 +223,10 @@ func (b *bridgeAdapter) GetPartyStatus(ctx context.Context) (*uiapp.PartySnapsho
 }
 
 func runBridgeCheck() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	client := gamejoin.NewClient("")
+	client.EnableAutoBootstrap(embeddedXInputDLL, embeddedBridgeBuild)
 	st, err := client.CheckHealth(ctx)
 	if err != nil {
 		return err

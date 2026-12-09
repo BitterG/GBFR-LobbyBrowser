@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -172,6 +174,13 @@ type Client struct {
 	httpClient    *http.Client
 	memSnapshotFn func() memoryNameSnapshot
 	identities    *peerIdentityCache
+
+	autoBootstrap bool
+	embeddedDLL   []byte
+	embeddedBuild string
+	bootstrapFn   func() bool
+	bootMu        sync.Mutex
+	attemptedPID  uint32
 }
 
 // NewClient creates a bridge client targeting baseURL (or GBFR_BRIDGE_URL / DefaultBridgeURL).
@@ -184,17 +193,38 @@ func NewClient(baseURL string) *Client {
 		u = DefaultBridgeURL
 	}
 	u = strings.TrimRight(u, "/")
+	dialer := &net.Dialer{Timeout: 400 * time.Millisecond}
 	return &Client{
 		baseURL: u,
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
+				DialContext:       dialer.DialContext,
 				DisableKeepAlives: true,
 			},
 		},
 		memSnapshotFn: readGameMemoryNames,
 		identities:    newPeerIdentityCache(),
 	}
+}
+
+// EnableAutoBootstrap equips the client with an embedded companion DLL so it automatically
+// deploys xinput9_1_0.dll into the game folder and dynamically attaches to an already-running
+// game process when 127.0.0.1:28810 is unreachable.
+func (c *Client) EnableAutoBootstrap(dllBytes []byte, buildVer string) {
+	c.bootMu.Lock()
+	c.autoBootstrap = true
+	c.embeddedDLL = dllBytes
+	c.embeddedBuild = buildVer
+	c.bootstrapFn = c.defaultEnsureLiveBridge
+	c.bootMu.Unlock()
+}
+
+func (c *Client) runBootstrap() bool {
+	if !c.autoBootstrap || c.bootstrapFn == nil {
+		return false
+	}
+	return c.bootstrapFn()
 }
 
 // BaseURL returns the configured bridge base URL.
@@ -229,8 +259,7 @@ func (c *Client) doGetJSON(ctx context.Context, path, httpErrPrefix, decodeErrPr
 	return nil
 }
 
-// CheckHealth probes GET /health?lite=1 on the companion plugin.
-func (c *Client) CheckHealth(ctx context.Context) (*HealthStatus, error) {
+func (c *Client) checkHealthOnce(ctx context.Context) (*HealthStatus, error) {
 	var st HealthStatus
 	if err := c.doGetJSON(ctx, "/health?lite=1", "插件健康检查异常", "解析插件健康状态失败", 512*1024, &st); err != nil {
 		return nil, err
@@ -238,10 +267,34 @@ func (c *Client) CheckHealth(ctx context.Context) (*HealthStatus, error) {
 	return &st, nil
 }
 
-// GetPartyStatus queries GET /party for PlayFab Party network and peer telemetry.
-func (c *Client) GetPartyStatus(ctx context.Context) (*PartyStatus, error) {
+// CheckHealth probes GET /health?lite=1 on the companion plugin.
+func (c *Client) CheckHealth(ctx context.Context) (*HealthStatus, error) {
+	st, err := c.checkHealthOnce(ctx)
+	if err != nil && c.autoBootstrap && errors.Is(err, ErrBridgeUnavailable) {
+		if c.runBootstrap() {
+			return c.checkHealthOnce(ctx)
+		}
+	}
+	return st, err
+}
+
+func (c *Client) getPartyStatusOnce(ctx context.Context) (*PartyStatus, error) {
 	var st PartyStatus
 	if err := c.doGetJSON(ctx, "/party", "插件网络监控接口异常", "解析插件网络监控状态失败", 64*1024, &st); err != nil {
+		return nil, err
+	}
+	return &st, nil
+}
+
+// GetPartyStatus queries GET /party for PlayFab Party network and peer telemetry.
+func (c *Client) GetPartyStatus(ctx context.Context) (*PartyStatus, error) {
+	st, err := c.getPartyStatusOnce(ctx)
+	if err != nil && c.autoBootstrap && errors.Is(err, ErrBridgeUnavailable) {
+		if c.runBootstrap() {
+			st, err = c.getPartyStatusOnce(ctx)
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	if st.Peers == nil {
@@ -256,7 +309,7 @@ func (c *Client) GetPartyStatus(ctx context.Context) (*PartyStatus, error) {
 			st.Peers = c.identities.applyAndRemember(st.Peers, time.Now())
 		}
 	}
-	return &st, nil
+	return st, nil
 }
 
 // BridgeError represents a structured error response returned by POST /join.
@@ -320,8 +373,18 @@ func (c *Client) JoinLobby(ctx context.Context, reqBody JoinRequest) error {
 		return err
 	}
 
+	err = c.joinLobbyOnce(ctx, payload, reqBody.IsQuestMatch)
+	if err != nil && c.autoBootstrap && errors.Is(err, ErrBridgeUnavailable) {
+		if c.runBootstrap() {
+			return c.joinLobbyOnce(ctx, payload, reqBody.IsQuestMatch)
+		}
+	}
+	return err
+}
+
+func (c *Client) joinLobbyOnce(ctx context.Context, payload []byte, isQuestMatch bool) error {
 	timeout := 3 * time.Second
-	if reqBody.IsQuestMatch {
+	if isQuestMatch {
 		timeout = 25 * time.Second
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -335,14 +398,14 @@ func (c *Client) JoinLobby(ctx context.Context, reqBody JoinRequest) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		if reqCtx.Err() == context.DeadlineExceeded {
 			return &BridgeError{
 				StatusCode: http.StatusGatewayTimeout,
 				Code:       "quest_join_timeout",
 				Raw:        err.Error(),
 			}
 		}
-		if errors.Is(err, context.Canceled) {
+		if reqCtx.Err() == context.Canceled || errors.Is(err, context.Canceled) {
 			return err
 		}
 		return fmt.Errorf("%w: %v", ErrBridgeUnavailable, err)

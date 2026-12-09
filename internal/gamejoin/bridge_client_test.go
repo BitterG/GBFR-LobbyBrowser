@@ -343,3 +343,53 @@ func TestBridgeClientHealthLargePayloadAndQMPinFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestBridgeClientAutoBootstrapRecovery(t *testing.T) {
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	deadURL := deadSrv.URL
+	deadSrv.Close()
+
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_ = json.NewEncoder(w).Encode(HealthStatus{OK: true, Ready: true, HasHook: true, CbID: 0x151})
+		case r.Method == http.MethodGet && r.URL.Path == "/party":
+			_ = json.NewEncoder(w).Encode(PartyStatus{OK: true, PartyHooked: true, ConnectionState: "not_in_room"})
+		case r.Method == http.MethodPost && r.URL.Path == "/join":
+			_ = json.NewEncoder(w).Encode(joinResponse{OK: true, SessionID: "BOOT123456789012"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer liveSrv.Close()
+
+	ctx := context.Background()
+
+	// 1. CheckHealth recovers via bootstrapFn.
+	bootCalls := 0
+	c := NewClient(deadURL)
+	c.memSnapshotFn = nil
+	c.autoBootstrap = true
+	c.bootstrapFn = func() bool {
+		bootCalls++
+		c.baseURL = liveSrv.URL
+		return true
+	}
+	st, err := c.CheckHealth(ctx)
+	if err != nil || !st.OK || !st.Ready || !st.HasHook || bootCalls != 1 {
+		t.Fatalf("CheckHealth auto-bootstrap failed: st=%+v err=%v bootCalls=%d", st, err, bootCalls)
+	}
+
+	// 2. GetPartyStatus recovers via bootstrapFn.
+	c.baseURL = deadURL
+	ps, err := c.GetPartyStatus(ctx)
+	if err != nil || !ps.OK || !ps.PartyHooked || bootCalls != 2 {
+		t.Fatalf("GetPartyStatus auto-bootstrap failed: ps=%+v err=%v bootCalls=%d", ps, err, bootCalls)
+	}
+
+	// 3. JoinLobby recovers via bootstrapFn.
+	c.baseURL = deadURL
+	if err := c.JoinSession(ctx, "BOOT123456789012"); err != nil || bootCalls != 3 {
+		t.Fatalf("JoinSession auto-bootstrap failed: err=%v bootCalls=%d", err, bootCalls)
+	}
+}

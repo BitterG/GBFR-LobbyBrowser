@@ -20,13 +20,176 @@ import (
 // AppID is Granblue Fantasy: Relink's Steam Application ID.
 const AppID = 881020
 
-var libPathRe = regexp.MustCompile(`"path"\s*"([^"]+)"`)
+// GameExeName is the GBFR Windows executable filename.
+const GameExeName = "granblue_fantasy_relink.exe"
 
-// FindSteamAPI locates steam_api64.dll from GBFR_STEAM_API, Steam libraryfolders.vdf,
-// common drive paths, or next to the current executable.
+var (
+	libPathRe       = regexp.MustCompile(`"path"\s*"([^"]+)"`)
+	appInstallDirRe = regexp.MustCompile(`"installdir"\s*"([^"]+)"`)
+)
+
+func fileExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+// RunningGameProcess locates a running granblue_fantasy_relink.exe process and
+// resolves its full executable path when accessible.
+func RunningGameProcess() (uint32, string) {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0, ""
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return 0, ""
+	}
+	for {
+		name := windows.UTF16ToString(pe.ExeFile[:])
+		if strings.EqualFold(name, GameExeName) {
+			pid := pe.ProcessID
+			var exePath string
+			if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid); err == nil {
+				buf := make([]uint16, 1024)
+				size := uint32(len(buf))
+				if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err == nil && size > 0 {
+					exePath = filepath.Clean(windows.UTF16ToString(buf[:size]))
+				}
+				_ = windows.CloseHandle(h)
+			}
+			return pid, exePath
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return 0, ""
+}
+
+func steamLibraryRoots() []string {
+	var roots []string
+	addRoot := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		clean := filepath.Clean(strings.ReplaceAll(raw, `\\`, `\`))
+		roots = append(roots, clean)
+		vdf := filepath.Join(clean, "steamapps", "libraryfolders.vdf")
+		if rawVdf, err := os.ReadFile(vdf); err == nil {
+			for _, m := range libPathRe.FindAllStringSubmatch(string(rawVdf), -1) {
+				p := strings.ReplaceAll(m[1], `\\`, `\`)
+				roots = append(roots, filepath.Clean(p))
+			}
+		}
+	}
+
+	regQueries := []struct {
+		root registry.Key
+		path string
+		val  string
+	}{
+		{registry.CURRENT_USER, `Software\Valve\Steam`, "SteamPath"},
+		{registry.LOCAL_MACHINE, `SOFTWARE\WOW6432Node\Valve\Steam`, "InstallPath"},
+		{registry.LOCAL_MACHINE, `SOFTWARE\Valve\Steam`, "InstallPath"},
+	}
+	for _, q := range regQueries {
+		if k, err := registry.OpenKey(q.root, q.path, registry.QUERY_VALUE); err == nil {
+			if p, _, err := k.GetStringValue(q.val); err == nil && p != "" {
+				addRoot(p)
+			}
+			_ = k.Close()
+		}
+	}
+
+	seen := make(map[string]struct{}, len(roots))
+	dedup := roots[:0]
+	for _, r := range roots {
+		lc := strings.ToLower(r)
+		if _, ok := seen[lc]; ok {
+			continue
+		}
+		seen[lc] = struct{}{}
+		dedup = append(dedup, r)
+	}
+	return dedup
+}
+
+func candidateGameDirs() []string {
+	var dirs []string
+	addDir := func(d string) {
+		d = strings.TrimSpace(d)
+		if d != "" {
+			dirs = append(dirs, filepath.Clean(d))
+		}
+	}
+
+	if _, exePath := RunningGameProcess(); exePath != "" {
+		addDir(filepath.Dir(exePath))
+	}
+	if override := strings.TrimSpace(os.Getenv("GBFR_GAME_DIR")); override != "" {
+		addDir(override)
+	}
+	if override := strings.TrimSpace(os.Getenv("GBFR_STEAM_API")); override != "" {
+		addDir(filepath.Dir(override))
+	}
+	if exe, err := os.Executable(); err == nil {
+		addDir(filepath.Dir(exe))
+	}
+
+	for _, lib := range steamLibraryRoots() {
+		manifest := filepath.Join(lib, "steamapps", fmt.Sprintf("appmanifest_%d.acf", AppID))
+		if raw, err := os.ReadFile(manifest); err == nil {
+			if m := appInstallDirRe.FindStringSubmatch(string(raw)); len(m) > 1 && strings.TrimSpace(m[1]) != "" {
+				addDir(filepath.Join(lib, "steamapps", "common", strings.TrimSpace(m[1])))
+			}
+		}
+		addDir(filepath.Join(lib, "steamapps", "common", "Granblue Fantasy Relink"))
+	}
+
+	for drv := byte('C'); drv <= byte('Z'); drv++ {
+		d := string(drv)
+		addDir(fmt.Sprintf(`%s:\Steam\steamapps\common\Granblue Fantasy Relink`, d))
+		addDir(fmt.Sprintf(`%s:\SteamLibrary\steamapps\common\Granblue Fantasy Relink`, d))
+		addDir(fmt.Sprintf(`%s:\Program Files (x86)\Steam\steamapps\common\Granblue Fantasy Relink`, d))
+		addDir(fmt.Sprintf(`%s:\Games\Granblue Fantasy Relink`, d))
+	}
+
+	seen := make(map[string]struct{}, len(dirs))
+	out := dirs[:0]
+	for _, d := range dirs {
+		lc := strings.ToLower(d)
+		if _, ok := seen[lc]; ok {
+			continue
+		}
+		seen[lc] = struct{}{}
+		out = append(out, d)
+	}
+	return out
+}
+
+// FindGameDir locates the installed Granblue Fantasy: Relink directory verified
+// by the presence of granblue_fantasy_relink.exe.
+func FindGameDir() (string, error) {
+	for _, dir := range candidateGameDirs() {
+		if fileExists(filepath.Join(dir, GameExeName)) {
+			return dir, nil
+		}
+	}
+	return "", errors.New("未找到《碧蓝幻想 Relink》游戏安装目录")
+}
+
+// FindSteamAPI locates steam_api64.dll from GBFR_STEAM_API, next to the current
+// executable, the detected game directory, Steam libraries, or common drive paths.
 func FindSteamAPI() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("GBFR_STEAM_API")); override != "" {
-		if st, err := os.Stat(override); err == nil && !st.IsDir() {
+		if fileExists(override) {
 			return override, nil
 		}
 	}
@@ -35,31 +198,11 @@ func FindSteamAPI() (string, error) {
 	if exe, err := os.Executable(); err == nil {
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "steam_api64.dll"))
 	}
-
-	var libs []string
-	if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Valve\Steam`, registry.QUERY_VALUE); err == nil {
-		if steamPath, _, err := k.GetStringValue("SteamPath"); err == nil && steamPath != "" {
-			steamPath = filepath.Clean(steamPath)
-			libs = append(libs, steamPath)
-			vdf := filepath.Join(steamPath, "steamapps", "libraryfolders.vdf")
-			if raw, err := os.ReadFile(vdf); err == nil {
-				for _, m := range libPathRe.FindAllStringSubmatch(string(raw), -1) {
-					p := strings.ReplaceAll(m[1], `\\`, `\`)
-					libs = append(libs, filepath.Clean(p))
-				}
-			}
-		}
-		_ = k.Close()
+	if gameDir, err := FindGameDir(); err == nil {
+		candidates = append(candidates, filepath.Join(gameDir, "steam_api64.dll"))
 	}
-
-	for _, lib := range libs {
-		candidates = append(candidates, filepath.Join(lib, "steamapps", "common", "Granblue Fantasy Relink", "steam_api64.dll"))
-	}
-	for _, drv := range []string{"C", "D", "E", "F", "G", "H"} {
-		candidates = append(candidates,
-			fmt.Sprintf(`%s:\Steam\steamapps\common\Granblue Fantasy Relink\steam_api64.dll`, drv),
-			fmt.Sprintf(`%s:\SteamLibrary\steamapps\common\Granblue Fantasy Relink\steam_api64.dll`, drv),
-		)
+	for _, dir := range candidateGameDirs() {
+		candidates = append(candidates, filepath.Join(dir, "steam_api64.dll"))
 	}
 
 	seen := make(map[string]struct{}, len(candidates))
@@ -69,7 +212,7 @@ func FindSteamAPI() (string, error) {
 			continue
 		}
 		seen[lc] = struct{}{}
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+		if fileExists(c) {
 			return c, nil
 		}
 	}
