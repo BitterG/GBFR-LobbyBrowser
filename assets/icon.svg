@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#192C48"/>
+      <stop offset="55%" stop-color="#112036"/>
+      <stop offset="100%" stop-color="#0B1525"/>
+    </linearGradient>
+    <radialGradient id="coreGlow" cx="50%" cy="50%" r="36%">
+      <stop offset="0%" stop-color="#5EB5F7" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#2B74B8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0D1726" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="goldBorder" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F0D48A"/>
+      <stop offset="48%" stop-color="#D4AF5A"/>
+      <stop offset="100%" stop-color="#B08939"/>
+    </linearGradient>
+    <linearGradient id="goldRing" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F3D992"/>
+      <stop offset="50%" stop-color="#D9B25A"/>
+      <stop offset="100%" stop-color="#A88134"/>
+    </linearGradient>
+    <linearGradient id="goldDark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#BA903B"/>
+      <stop offset="100%" stop-color="#8A6725"/>
+    </linearGradient>
+    <linearGradient id="ribbonLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#C9EEFF"/>
+      <stop offset="55%" stop-color="#6BC3FF"/>
+      <stop offset="100%" stop-color="#358DE0"/>
+    </linearGradient>
+    <linearGradient id="ribbonShade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#489CEB"/>
+      <stop offset="100%" stop-color="#2260A8"/>
+    </linearGradient>
+    <linearGradient id="starLight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#DDF4FF"/>
+      <stop offset="65%" stop-color="#7AC9FF"/>
+      <stop offset="100%" stop-color="#49A1F2"/>
+    </linearGradient>
+    <linearGradient id="starShade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5EB5F7"/>
+      <stop offset="100%" stop-color="#2D77C4"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer rounded-square squircle badge -->
+  <rect x="8" y="8" width="496" height="496" rx="106" fill="url(#bgGrad)" stroke="#233A5A" stroke-width="4"/>
+
+  <!-- Antique-gold inner border -->
+  <rect x="30" y="30" width="452" height="452" rx="88" fill="none" stroke="url(#goldBorder)" stroke-width="8.5"/>
+
+  <!-- Soft azure ambient core glow -->
+  <circle cx="256" cy="256" r="175" fill="url(#coreGlow)"/>
+
+  <!-- Back portions of azure ribbons weaving behind the compass ring -->
+  <path d="M110 245 C78 214 78 164 114 146 C136 136 156 144 176 156 C140 162 114 180 112 212 C111 224 114 236 118 248 Z" fill="url(#ribbonShade)"/>
+  <path d="M402 267 C434 298 434 348 398 366 C376 376 356 368 336 356 C372 350 398 332 400 300 C401 288 398 276 394 264 Z" fill="url(#ribbonShade)"/>
+  <path d="M126 308 C114 358 144 406 202 414 C222 417 238 414 248 408 C206 404 164 388 152 350 C146 336 144 322 145 310 Z" fill="url(#ribbonLight)"/>
+
+  <!-- Golden astrolabe compass ring -->
+  <circle cx="256" cy="256" r="144" fill="none" stroke="url(#goldDark)" stroke-width="26"/>
+  <circle cx="256" cy="256" r="144" fill="none" stroke="url(#goldRing)" stroke-width="19"/>
+  <circle cx="256" cy="256" r="134" fill="none" stroke="#8C6927" stroke-width="2.5"/>
+  <circle cx="256" cy="256" r="154" fill="none" stroke="#F6E2A6" stroke-width="2" opacity="0.65"/>
+
+  <!-- 4 Cardinal faceted golden compass spikes -->
+  <!-- North -->
+  <polygon points="256,64 241,116 256,112" fill="#F2D78C"/>
+  <polygon points="256,64 271,116 256,112" fill="#C49940"/>
+  <!-- South -->
+  <polygon points="256,448 241,396 256,400" fill="#E6C26D"/>
+  <polygon points="256,448 271,396 256,400" fill="#B58A34"/>
+  <!-- West -->
+  <polygon points="64,256 116,241 112,256" fill="#F2D78C"/>
+  <polygon points="64,256 116,271 112,256" fill="#C49940"/>
+  <!-- East -->
+  <polygon points="448,256 396,241 400,256" fill="#E6C26D"/>
+  <polygon points="448,256 396,271 400,256" fill="#B58A34"/>
+
+  <!-- Front sweeping azure ribbons & wind wisps -->
+  <!-- Upper-left main ribbon -->
+  <path d="M88 214 C72 172 102 128 158 134 C194 138 220 144 244 126 C228 154 196 168 158 164 C118 160 98 182 104 218 Z" fill="url(#ribbonLight)"/>
+  <!-- Upper-left fine wind wisp -->
+  <path d="M110 130 C130 96 164 96 196 92 C210 90 220 84 228 74 C216 98 198 106 168 108 C144 110 124 116 110 130 Z" fill="url(#ribbonLight)"/>
+
+  <!-- Lower-right main ribbon -->
+  <path d="M424 298 C440 340 410 384 354 378 C318 374 292 368 268 386 C284 358 316 344 354 348 C394 352 414 330 408 294 Z" fill="url(#ribbonLight)"/>
+  <!-- Lower-right fine wind wisp -->
+  <path d="M402 382 C382 416 348 416 316 420 C302 422 292 428 284 438 C296 414 314 406 344 404 C368 402 388 396 402 382 Z" fill="url(#ribbonLight)"/>
+
+  <!-- Central faceted 4-point sky-azure star crystal -->
+  <!-- Top-left & bottom-left facets -->
+  <polygon points="256,140 232,232 256,256" fill="url(#starLight)"/>
+  <polygon points="256,140 280,232 256,256" fill="url(#starShade)"/>
+  <polygon points="140,256 232,232 256,256" fill="url(#starLight)"/>
+  <polygon points="140,256 232,280 256,256" fill="url(#starShade)"/>
+  <polygon points="372,256 280,232 256,256" fill="url(#starLight)"/>
+  <polygon points="372,256 280,280 256,256" fill="url(#starShade)"/>
+  <polygon points="256,372 232,280 256,256" fill="url(#starLight)"/>
+  <polygon points="256,372 280,280 256,256" fill="url(#starShade)"/>
+
+  <!-- Luminous ivory-white inner star cross highlight -->
+  <polygon points="256,164 263,249 348,256 263,263 256,348 249,263 164,256 249,249" fill="#F3EFE6" opacity="0.96"/>
+</svg>

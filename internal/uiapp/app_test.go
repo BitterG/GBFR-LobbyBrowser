@@ -2545,3 +2545,24 @@ func TestLaptopSmallScreenAdaptiveLayoutAndModals(t *testing.T) {
 	assertInside(tester, "加入", 620, 420, "resize_after_manual_col_width")
 	assertInside(tester, "复制", 620, 420, "resize_after_manual_col_width")
 }
+
+func TestHeaderLogoBitmap(t *testing.T) {
+	bmp := headerLogoBitmap()
+	if bmp == nil {
+		t.Fatalf("expected embedded headerLogoBitmap() to decode non-nil")
+	}
+	w, h := ui.ImageSize(bmp)
+	if w != 64 || h != 64 {
+		t.Fatalf("expected header logo bitmap size 64x64, got %.0fx%.0f", w, h)
+	}
+
+	app := NewAppState(AppOptions{})
+	tester := ui.NewTester(app.View, 1280, 720)
+	tester.Frame()
+	if !tester.HasText("GRANBLUE FANTASY: Relink") {
+		t.Fatalf("expected roomy desktop header eyebrow text at 1280x720")
+	}
+	if !tester.HasText("联机大厅搜索器") {
+		t.Fatalf("expected roomy desktop header title text at 1280x720")
+	}
+}

@@ -1,11 +1,75 @@
+# Compiled binaries & build outputs
 *.exe
 *.exe~
 *.dll
 !plugin/xinput9_1_0.dll
+*.so
+*.dylib
+*.o
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.test
+*.out
+coverage.*
+
+# Temporary, backup & log files
 *.bak
-*.log
 *.tmp
+*.log
+*.swp
+*.swo
+
+# Local config & secrets
+.env
+.env.*
+/settings.json
+
+# OS, IDE & Agent directories
 .DS_Store
-docs/traces/
-tools/__pycache__/
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/
 .worktrees/
+.claude/
+.cursor/
+
+# Python, Node & Reverse-Engineering / IDA artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.dmp
+
+# Runtime debug traces & local scratch notes
+docs/traces/
+/reqable-mcp/
+新建 文本文档*.txt
+
+# One-off local RE / patch scratch scripts in tools/
+tools/_*
+tools/add_strings_import.py
+tools/bump_build.py
+tools/dump_hx.py
+tools/fix_entry*.py
+tools/ida_*.py
+tools/idamcp.py
+tools/patch_*.py
+tools/step_*.py
+tools/tag4.py
+tools/verify_quest_join.ps1
+!tools/build_icon.py
+!tools/install_plugin.ps1
+!tools/watch_room.ps1

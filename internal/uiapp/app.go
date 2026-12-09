@@ -1371,6 +1371,12 @@ func (a *AppState) renderHeader(c *ui.Context) {
 	}
 
 	ui.Row(c).Background(ColHeaderBg).Padding(padY, padX).Gap(gap).Wrap().AlignItems(ui.Center).Children(func() {
+		if !compact {
+			if bmp := headerLogoBitmap(); bmp != nil {
+				logoSz := float32(36) * a.fontScale()
+				ui.Image(c, bmp).Width(logoSz).Height(logoSz).Shrink(0)
+			}
+		}
 		ui.Column(c).Gap(2).MinWidth(0).Children(func() {
 			if !compact {
 				ui.Text(c, "GRANBLUE FANTASY: Relink").FontSize(a.fontSize(-2)).Bold().TextColor(ColGold)

@@ -138,6 +138,7 @@ func main() {
 				win.SetSize(nw, nh)
 			}
 		}
+		applyWindowIcon(win)
 		appState.SetWindow(win)
 		appState.SyncOverlayOnStartup()
 		win.OnClosed(func() {
