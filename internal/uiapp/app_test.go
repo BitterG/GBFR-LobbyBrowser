@@ -3,6 +3,7 @@ package uiapp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"path/filepath"
@@ -1134,5 +1135,464 @@ func TestOrderOverlayPeersRegionShortAndAutoExpandHeight(t *testing.T) {
 	_, hTall := shortOverlay.Size()
 	if hTall != 420 {
 		t.Fatalf("expected tall overlay height 420 to stay untouched, got %d", hTall)
+	}
+}
+
+type mockLobbyFetcher struct {
+	mu                sync.Mutex
+	titleID           string
+	cooldown          time.Duration
+	rateLimitCooldown time.Duration
+	calls             []playfab.QueryOptions
+	handler           func(opts playfab.QueryOptions, callIdx int) (*playfab.SearchResult, error)
+}
+
+func (m *mockLobbyFetcher) FetchLobbies(_ context.Context, opts playfab.QueryOptions) (*playfab.SearchResult, error) {
+	m.mu.Lock()
+	m.calls = append(m.calls, opts)
+	idx := len(m.calls)
+	fn := m.handler
+	m.mu.Unlock()
+	if fn != nil {
+		return fn(opts, idx)
+	}
+	return &playfab.SearchResult{FetchedAt: time.Now()}, nil
+}
+
+func (m *mockLobbyFetcher) CooldownRemaining() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cooldown
+}
+
+func (m *mockLobbyFetcher) RateLimitCooldownRemaining() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.rateLimitCooldown
+}
+
+func (m *mockLobbyFetcher) TitleID() string {
+	if m.titleID == "" {
+		return "142F31"
+	}
+	return m.titleID
+}
+
+func (m *mockLobbyFetcher) snapshotCalls() []playfab.QueryOptions {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := make([]playfab.QueryOptions, len(m.calls))
+	copy(cp, m.calls)
+	return cp
+}
+
+func makeSyntheticLobbies(start, count int) []playfab.Lobby {
+	out := make([]playfab.Lobby, 0, count)
+	for i := 0; i < count; i++ {
+		n := start + i
+		out = append(out, playfab.Lobby{
+			LobbyID:          fmt.Sprintf("L-%03d", n),
+			SessionID:        fmt.Sprintf("SESSION%09d", n),
+			ConnectionString: fmt.Sprintf("conn-%03d", n),
+			CurrentPlayers:   (n % 3) + 1,
+			MaxPlayers:       4,
+			MembershipLock:   "Unlocked",
+			IsQuestMatch:     n%2 == 0,
+			QuestID:          4223776,
+			QuestHex:         "407320",
+			QuestName:        fmt.Sprintf("任务房 #%03d", n),
+			DifficultyLabel:  "PROUD",
+			Power:            40000 - n*10,
+			Region:           3,
+			RegionLabel:      "亚洲",
+			LeaderName:       fmt.Sprintf("Host%03d", n),
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
+		})
+	}
+	return out
+}
+
+func TestPaginationLocalAndOnDemandServerLoad(t *testing.T) {
+	var uiMu sync.Mutex
+	mainDone := make(chan struct{}, 8)
+	runSync := func(fn func()) {
+		uiMu.Lock()
+		fn()
+		uiMu.Unlock()
+		select {
+		case mainDone <- struct{}{}:
+		default:
+		}
+	}
+	waitMain := func() {
+		t.Helper()
+		select {
+		case <-mainDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for async main-thread callback")
+		}
+	}
+
+	fetcher := &mockLobbyFetcher{
+		handler: func(opts playfab.QueryOptions, callIdx int) (*playfab.SearchResult, error) {
+			if callIdx == 1 {
+				batch := makeSyntheticLobbies(1, 50)
+				return &playfab.SearchResult{
+					Lobbies:      batch,
+					RawCount:     50,
+					TotalMatched: 110,
+					FetchedAt:    time.Now(),
+				}, nil
+			}
+			// Batch 2 returns 10 overlapping rooms + 30 brand-new rooms
+			batch := append(makeSyntheticLobbies(1, 10), makeSyntheticLobbies(51, 30)...)
+			return &playfab.SearchResult{
+				Lobbies:      batch,
+				RawCount:     len(batch),
+				TotalMatched: 110,
+				FetchedAt:    time.Now(),
+			}, nil
+		},
+	}
+
+	var copied string
+	bridge := &mockBridge{
+		ready:        true,
+		joined:       make(chan string, 4),
+		joinedTarget: make(chan JoinTarget, 4),
+		joinTimeout:  make(chan time.Duration, 4),
+	}
+	app := NewAppState(AppOptions{
+		Fetcher:      fetcher,
+		Bridge:       bridge,
+		CopyFn:       func(s string) { copied = s },
+		SaveSettings: func(config.Settings) error { return nil },
+		RunOnMain:    runSync,
+	})
+	defer app.Shutdown()
+
+	uiMu.Lock()
+	app.Refresh()
+	uiMu.Unlock()
+	// Refresh spawns CheckBridge + FetchLobbies (2 main callbacks)
+	waitMain()
+	waitMain()
+
+	uiMu.Lock()
+	if len(fetcher.snapshotCalls()) != 1 {
+		t.Fatalf("expected 1 initial FetchLobbies call, got %d", len(fetcher.snapshotCalls()))
+	}
+	if len(app.viewLobbies) != 50 || len(app.pageLobbies()) != 20 || app.TotalPages() != 3 || !app.CanLoadMoreFromServer() {
+		t.Fatalf("unexpected page 1 state: view=%d page=%d totalPages=%d canMore=%v",
+			len(app.viewLobbies), len(app.pageLobbies()), app.TotalPages(), app.CanLoadMoreFromServer())
+	}
+	tester := ui.NewTester(app.View, 1260, 760)
+	if !tester.HasText("第 1 / 3+ 页") {
+		t.Fatalf("expected page 1 indicator '第 1 / 3+ 页'")
+	}
+
+	// Flip to Page 2 locally (0 network calls)
+	if err := tester.Click("下一页"); err != nil {
+		t.Fatalf("click 下一页 (1->2) failed: %v", err)
+	}
+	tester.Frame()
+	if app.currentPage != 2 || len(fetcher.snapshotCalls()) != 1 {
+		t.Fatalf("expected local flip to page 2 with 1 total call, got page=%d calls=%d", app.currentPage, len(fetcher.snapshotCalls()))
+	}
+	if !tester.HasText("任务房 #021") || tester.HasText("任务房 #001") {
+		t.Fatalf("expected Page 2 to show room #021 and hide #001")
+	}
+
+	// Copy and Join on Page 2 must act on Page 2's row (L-021), NOT Page 1's row (L-001).
+	if err := tester.Click("复制"); err != nil {
+		t.Fatalf("click 复制 on Page 2 failed: %v", err)
+	}
+	if copied != "SESSION000000021" {
+		t.Fatalf("Page 2 copy = %q, want SESSION000000021", copied)
+	}
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click 加入 on Page 2 failed: %v", err)
+	}
+	uiMu.Unlock()
+	select {
+	case target := <-bridge.joinedTarget:
+		if target.LobbyID != "L-021" {
+			t.Fatalf("Page 2 joined LobbyID = %q, want L-021", target.LobbyID)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for Page 2 join target")
+	}
+	waitMain() // applyJoinResult callback
+
+	// Flip to Page 3 locally (still 1 FetchLobbies call total)
+	uiMu.Lock()
+	if err := tester.Click("下一页"); err != nil {
+		t.Fatalf("click 下一页 (2->3) failed: %v", err)
+	}
+	tester.Frame()
+	if app.currentPage != 3 || len(app.pageLobbies()) != 10 || len(fetcher.snapshotCalls()) != 1 {
+		t.Fatalf("expected local flip to page 3 (10 rows, 1 call), got page=%d rows=%d calls=%d",
+			app.currentPage, len(app.pageLobbies()), len(fetcher.snapshotCalls()))
+	}
+
+	// Clicking 下一页 on last loaded page triggers 1 on-demand server batch with a distinct query.
+	if err := tester.Click("下一页"); err != nil {
+		t.Fatalf("click 下一页 (3->load more) failed: %v", err)
+	}
+	uiMu.Unlock()
+	waitMain()
+
+	uiMu.Lock()
+	calls := fetcher.snapshotCalls()
+	if len(calls) != 2 {
+		t.Fatalf("expected exactly 2 FetchLobbies calls after loading next batch, got %d", len(calls))
+	}
+	if batchKey(calls[0]) == batchKey(calls[1]) {
+		t.Fatalf("expected batch 2 to use a distinct query from batch 1, both were %q", batchKey(calls[0]))
+	}
+	if len(app.allLobbies) != 80 || app.currentPage != 4 || app.pageLobbies()[0].LobbyID != "L-061" {
+		t.Fatalf("expected 80 deduplicated lobbies and auto-advance to Page 4 starting at L-061, got total=%d page=%d first=%v",
+			len(app.allLobbies), app.currentPage, app.pageLobbies()[0].LobbyID)
+	}
+	if app.viewLobbies[0].LobbyID != "L-001" {
+		t.Fatalf("expected Page 1 order preserved after appending batch 2, got first=%q", app.viewLobbies[0].LobbyID)
+	}
+
+	// PrevPage moves back locally with 0 calls
+	tester.Frame()
+	if err := tester.Click("上一页"); err != nil {
+		t.Fatalf("click 上一页 failed: %v", err)
+	}
+	if app.currentPage != 3 || len(fetcher.snapshotCalls()) != 2 {
+		t.Fatalf("expected PrevPage -> 3 with 0 extra calls, got page=%d calls=%d", app.currentPage, len(fetcher.snapshotCalls()))
+	}
+	uiMu.Unlock()
+
+	// Verify when RawCount < 50 (all rooms already loaded), CanLoadMoreFromServer is false and 0 extra calls occur.
+	smallFetcher := &mockLobbyFetcher{
+		handler: func(opts playfab.QueryOptions, _ int) (*playfab.SearchResult, error) {
+			return &playfab.SearchResult{
+				Lobbies:      makeSyntheticLobbies(1, 41),
+				RawCount:     41,
+				TotalMatched: 41,
+				FetchedAt:    time.Now(),
+			}, nil
+		},
+	}
+	smallApp := NewAppState(AppOptions{
+		Fetcher:      smallFetcher,
+		SaveSettings: func(config.Settings) error { return nil },
+		RunOnMain:    runSync,
+	})
+	defer smallApp.Shutdown()
+	uiMu.Lock()
+	smallApp.Refresh()
+	uiMu.Unlock()
+	waitMain()
+	uiMu.Lock()
+	if smallApp.CanLoadMoreFromServer() || smallApp.TotalPages() != 3 {
+		t.Fatalf("expected 41-room result exhausted with 3 pages, got canMore=%v pages=%d", smallApp.CanLoadMoreFromServer(), smallApp.TotalPages())
+	}
+	smallApp.NextPage()
+	smallApp.NextPage()
+	smallApp.NextPage() // already on last page, must not call fetcher
+	if smallApp.currentPage != 3 || len(smallFetcher.snapshotCalls()) != 1 {
+		t.Fatalf("expected stay at page 3 with 1 call, got page=%d calls=%d", smallApp.currentPage, len(smallFetcher.snapshotCalls()))
+	}
+	uiMu.Unlock()
+}
+
+func TestTrueServerSearchAndFilterCoalescing(t *testing.T) {
+	// Unit-check ResolveSearchSpec classification
+	if sp := ResolveSearchSpec("18r6sgxlalf0w02c"); !sp.ServerMatch || sp.SessionID != "18R6SGXLALF0W02C" {
+		t.Fatalf("ResolveSearchSpec(session) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("71f9619d-c4fe-4240-9a38-6e2a44418344.r-20260323"); !sp.ServerMatch || sp.LobbyID == "" {
+		t.Fatalf("ResolveSearchSpec(lobbyID) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("终焉幻影"); !sp.ServerMatch || sp.QuestID != 0x407320 {
+		t.Fatalf("ResolveSearchSpec(终焉幻影) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("#40B309"); !sp.ServerMatch || sp.QuestID != 0x40B309 {
+		t.Fatalf("ResolveSearchSpec(#40B309) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("PROUD"); !sp.ServerMatch || sp.QuestIDMin != 0x407000 || sp.QuestIDMax != 0x407FFF {
+		t.Fatalf("ResolveSearchSpec(PROUD) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("ER · R11"); !sp.ServerMatch || sp.QuestIDMin != 0x40B000 || sp.QuestIDMax != 0x40BFFF {
+		t.Fatalf("ResolveSearchSpec(ER R11) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("效率速刷"); !sp.ServerMatch || sp.PlayStyle != 3 {
+		t.Fatalf("ResolveSearchSpec(效率速刷) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("苦瓜"); !sp.Active || sp.ServerMatch {
+		t.Fatalf("ResolveSearchSpec(host nickname) should fall back to local filter, got %+v", sp)
+	}
+
+	var uiMu sync.Mutex
+	mainDone := make(chan struct{}, 16)
+	runSync := func(fn func()) {
+		uiMu.Lock()
+		fn()
+		uiMu.Unlock()
+		select {
+		case mainDone <- struct{}{}:
+		default:
+		}
+	}
+	waitMain := func() {
+		t.Helper()
+		select {
+		case <-mainDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for main-thread callback")
+		}
+	}
+
+	fetcher := &mockLobbyFetcher{
+		handler: func(opts playfab.QueryOptions, _ int) (*playfab.SearchResult, error) {
+			if opts.SessionID != "" {
+				return &playfab.SearchResult{
+					Lobbies: []playfab.Lobby{{
+						LobbyID:        "exact-locked-pw",
+						SessionID:      opts.SessionID,
+						IsLocked:       true,
+						HasPassword:    true,
+						CurrentPlayers: 4,
+						MaxPlayers:     4,
+						QuestName:      "好友私密房",
+						LeaderName:     "Friend",
+						LeaderPlatform: 1,
+						PlatformLabel:  "Steam",
+						RegionLabel:    "日本",
+					}},
+					RawCount:     1,
+					TotalMatched: 1,
+					FetchedAt:    time.Now(),
+				}, nil
+			}
+			return &playfab.SearchResult{
+				Lobbies:      makeSyntheticLobbies(1, 5),
+				RawCount:     5,
+				TotalMatched: 5,
+				FetchedAt:    time.Now(),
+			}, nil
+		},
+	}
+
+	app := NewAppState(AppOptions{
+		Fetcher:      fetcher,
+		SaveSettings: func(config.Settings) error { return nil },
+		RunOnMain:    runSync,
+	})
+	defer app.Shutdown()
+
+	// 1. Typing must make 0 HTTP calls
+	uiMu.Lock()
+	app.searchQuery = "终焉"
+	app.onSearchQueryEdited()
+	app.searchQuery = "终焉幻影"
+	app.onSearchQueryEdited()
+	if len(fetcher.snapshotCalls()) != 0 {
+		t.Fatalf("typing must not trigger PlayFab calls, got %d", len(fetcher.snapshotCalls()))
+	}
+
+	// 2. Explicit TriggerServerSearch sends 1 call with QuestID = 0x407320
+	app.TriggerServerSearch()
+	uiMu.Unlock()
+	waitMain()
+
+	uiMu.Lock()
+	calls := fetcher.snapshotCalls()
+	if len(calls) != 1 || calls[0].QuestID != 0x407320 {
+		t.Fatalf("expected 1 call with QuestID=0x407320, got %+v", calls)
+	}
+
+	// 3. Exact 16-char SessionID search bypasses lock/password/full filters and displays the room
+	app.searchQuery = "18r6sgxlalf0w02c"
+	app.TriggerServerSearch()
+	uiMu.Unlock()
+	waitMain()
+
+	uiMu.Lock()
+	calls = fetcher.snapshotCalls()
+	if len(calls) != 2 || calls[1].SessionID != "18R6SGXLALF0W02C" {
+		t.Fatalf("expected SessionID server query, got %+v", calls)
+	}
+	if len(app.viewLobbies) != 1 || app.viewLobbies[0].LobbyID != "exact-locked-pw" {
+		t.Fatalf("exact SessionID match must remain visible even when locked/passworded, got %+v", app.viewLobbies)
+	}
+
+	// 4. Unknown ER hex (#40B309) and PROUD difficulty tier queries
+	app.searchQuery = "#40B309"
+	app.TriggerServerSearch()
+	uiMu.Unlock()
+	waitMain()
+	uiMu.Lock()
+	if got := fetcher.snapshotCalls(); len(got) != 3 || got[2].QuestID != 0x40B309 {
+		t.Fatalf("expected #40B309 -> QuestID=0x40B309, got %+v", got)
+	}
+
+	app.searchQuery = "PROUD"
+	app.TriggerServerSearch()
+	uiMu.Unlock()
+	waitMain()
+	uiMu.Lock()
+	if got := fetcher.snapshotCalls(); len(got) != 4 || got[3].QuestIDMin != 0x407000 || got[3].QuestIDMax != 0x407FFF {
+		t.Fatalf("expected PROUD -> 0x407000..0x407FFF, got %+v", got)
+	}
+
+	// 5. Rapidly toggling multiple server filters coalesces into exactly 1 debounced call
+	app.ClearServerSearch()
+	app.roomMode = 1
+	app.onServerFilterChanged()
+	app.regionFilter = "日本"
+	app.onServerFilterChanged()
+	app.hideFull = false
+	app.onServerFilterChanged()
+	callsBeforeDebounce := len(fetcher.snapshotCalls())
+	uiMu.Unlock()
+
+	if callsBeforeDebounce != 4 {
+		t.Fatalf("filter toggles must debounce instead of firing immediately, calls=%d", callsBeforeDebounce)
+	}
+	// Wait for debounce timer to trigger Refresh + Refresh completion callback
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		uiMu.Lock()
+		n := len(fetcher.snapshotCalls())
+		stillLoading := app.loading
+		uiMu.Unlock()
+		if n >= 5 && !stillLoading {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for coalesced debounce fetch (calls=%d loading=%v)", n, stillLoading)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	uiMu.Lock()
+	calls = fetcher.snapshotCalls()
+	if len(calls) != 5 {
+		t.Fatalf("expected 4 rapid filter changes to coalesce into 1 server call (total 5), got %d", len(calls))
+	}
+	last := calls[4]
+	if last.RoomMode != 1 || last.RegionFilter != "日本" || last.HideFull {
+		t.Fatalf("expected coalesced query with RoomMode=1 Region=日本 HideFull=false, got %+v", last)
+	}
+
+	// 6. Active cooldown prevents any filter-sync call from firing prematurely
+	fetcher.mu.Lock()
+	fetcher.cooldown = 10 * time.Second
+	fetcher.mu.Unlock()
+	app.roomMode = 2
+	app.onServerFilterChanged()
+	uiMu.Unlock()
+
+	time.Sleep(600 * time.Millisecond)
+	if len(fetcher.snapshotCalls()) != 5 {
+		t.Fatalf("expected 0 requests during active cooldown, got %d", len(fetcher.snapshotCalls()))
 	}
 }

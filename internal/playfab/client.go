@@ -64,24 +64,103 @@ type Lobby struct {
 // SearchResult holds a deduplicated batch of live lobbies and server total count.
 type SearchResult struct {
 	Lobbies      []Lobby
+	RawCount     int
 	TotalMatched int
 	FetchedAt    time.Time
 }
 
-// QueryOptions controls server-side OData filtering for FindLobbies so a single
-// API call fetches the most relevant rooms instead of hitting rate limits.
+// ServerSort selects the PlayFab FindLobbies OrderBy clause.
+type ServerSort int
+
+const (
+	SortNewest      ServerSort = iota // "" (PlayFab default: creation time descending)
+	SortPlayersDesc                   // "lobby/memberCount desc"
+	SortPlayersAsc                    // "lobby/memberCount asc"
+	SortPowerDesc                     // "number_key15 desc"
+	SortPowerAsc                      // "number_key15 asc"
+)
+
+// BuildOrderBy maps ServerSort to a PlayFab FindLobbies OrderBy clause.
+func BuildOrderBy(s ServerSort) string {
+	switch s {
+	case SortPlayersDesc:
+		return "lobby/memberCount desc"
+	case SortPlayersAsc:
+		return "lobby/memberCount asc"
+	case SortPowerDesc:
+		return "number_key15 desc"
+	case SortPowerAsc:
+		return "number_key15 asc"
+	default:
+		return ""
+	}
+}
+
+// QueryOptions controls server-side OData filtering and ordering for FindLobbies
+// so each API call fetches the most relevant rooms without triggering HTTP 429.
 type QueryOptions struct {
-	RoomMode       int  // 0=all, 1=quest match (number_key9 eq 1), 2=free lobby (number_key9 eq 0)
-	OnlyUnlocked   bool // lobby/membershipLock eq 'Unlocked' (plus number_key22 eq 0 when RoomMode == 1)
-	OnlyNoPassword bool // string_key3 eq '5555555555'
-	HideFull       bool // lobby/memberCountRemaining gt 0
+	RoomMode       int        // 0=all, 1=quest match (number_key9 eq 1), 2=free lobby (number_key9 eq 0)
+	OnlyUnlocked   bool       // lobby/membershipLock eq 'Unlocked' and number_key22 eq 0
+	OnlyNoPassword bool       // string_key3 eq '5555555555'
+	HideFull       bool       // lobby/memberCountRemaining gt 0
+	RegionFilter   string     // "", "全部地区", "全区/不限", "日本", "亚洲", "北美", "欧洲", "其他"
+	SortMode       ServerSort // PlayFab OrderBy clause (default SortNewest = "")
+
+	// True server-side search constraints (optional; zero values = unset)
+	SessionID  string // exact 16-char session code -> string_key2 eq '<UPPER>'
+	LobbyID    string // exact PlayFab LobbyId -> string_key1 eq '<ID>'
+	QuestID    int    // exact quest ID -> number_key12 eq <id>
+	QuestIDMin int    // range min -> number_key12 ge <min>
+	QuestIDMax int    // range max -> number_key12 le <max>
+	Purpose    int    // free-lobby purpose -> number_key3 eq <p>
+	PlayStyle  int    // free-lobby play_style -> number_key4 eq <s>
+
+	// On-demand server pagination slice bounds (optional; 0 = unset)
+	MinPlayers int // lobby/memberCount ge <n>
+	MaxPlayers int // lobby/memberCount le <n>
+	MinPower   int // number_key15 ge <p>
+	MaxPower   int // number_key15 le <p>
+}
+
+func sanitizeSessionID(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			b.WriteByte(c)
+		case c >= 'A' && c <= 'Z':
+			b.WriteByte(c)
+		case c >= 'a' && c <= 'z':
+			b.WriteByte(c - 'a' + 'A')
+		}
+	}
+	return b.String()
+}
+
+func sanitizeLobbyID(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '.' || c == '_' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // BuildFilter builds a PlayFab FindLobbies OData filter string from opts.
 func BuildFilter(opts QueryOptions) string {
+	if sid := sanitizeSessionID(opts.SessionID); sid != "" {
+		return fmt.Sprintf("string_key2 eq '%s'", sid)
+	}
+	if lid := sanitizeLobbyID(opts.LobbyID); lid != "" {
+		return fmt.Sprintf("string_key1 eq '%s'", lid)
+	}
+
 	var parts []string
 	if opts.OnlyUnlocked {
-		parts = append(parts, "lobby/membershipLock eq 'Unlocked'")
+		parts = append(parts, "lobby/membershipLock eq 'Unlocked'", "number_key22 eq 0")
 	}
 	if opts.HideFull {
 		parts = append(parts, "lobby/memberCountRemaining gt 0")
@@ -92,11 +171,47 @@ func BuildFilter(opts QueryOptions) string {
 	switch opts.RoomMode {
 	case 1:
 		parts = append(parts, "number_key9 eq 1")
-		if opts.OnlyUnlocked {
-			parts = append(parts, "number_key22 eq 0")
-		}
 	case 2:
 		parts = append(parts, "number_key9 eq 0")
+	}
+	if code, isOther, ok := gamedata.RegionCodeFromLabel(opts.RegionFilter); ok {
+		regKey := "number_key5"
+		if opts.RoomMode == 1 {
+			regKey = "number_key19"
+		}
+		if isOther {
+			parts = append(parts, fmt.Sprintf("%s gt %d", regKey, code))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s eq %d", regKey, code))
+		}
+	}
+	if opts.QuestID > 0 {
+		parts = append(parts, fmt.Sprintf("number_key12 eq %d", opts.QuestID))
+	} else {
+		if opts.QuestIDMin > 0 {
+			parts = append(parts, fmt.Sprintf("number_key12 ge %d", opts.QuestIDMin))
+		}
+		if opts.QuestIDMax > 0 {
+			parts = append(parts, fmt.Sprintf("number_key12 le %d", opts.QuestIDMax))
+		}
+	}
+	if opts.Purpose > 0 {
+		parts = append(parts, fmt.Sprintf("number_key3 eq %d", opts.Purpose))
+	}
+	if opts.PlayStyle > 0 {
+		parts = append(parts, fmt.Sprintf("number_key4 eq %d", opts.PlayStyle))
+	}
+	if opts.MinPlayers > 0 {
+		parts = append(parts, fmt.Sprintf("lobby/memberCount ge %d", opts.MinPlayers))
+	}
+	if opts.MaxPlayers > 0 {
+		parts = append(parts, fmt.Sprintf("lobby/memberCount le %d", opts.MaxPlayers))
+	}
+	if opts.MinPower > 0 {
+		parts = append(parts, fmt.Sprintf("number_key15 ge %d", opts.MinPower))
+	}
+	if opts.MaxPower > 0 {
+		parts = append(parts, fmt.Sprintf("number_key15 le %d", opts.MaxPower))
 	}
 	return strings.Join(parts, " and ")
 }
@@ -187,6 +302,17 @@ func (c *Client) CooldownRemaining() time.Duration {
 		}
 	}
 	return rem
+}
+
+// RateLimitCooldownRemaining returns only the server HTTP 429 cooldown duration,
+// excluding the routine local 3-second request pacing guard.
+func (c *Client) RateLimitCooldownRemaining() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if d := time.Until(c.cooldownUntil); d > 0 {
+		return d
+	}
+	return 0
 }
 
 func (c *Client) baseURL() string {
@@ -561,7 +687,7 @@ func (c *Client) FetchLobbies(ctx context.Context, opts QueryOptions) (*SearchRe
 	}
 
 	filter := BuildFilter(opts)
-	orderBy := "lobby/memberCount desc"
+	orderBy := BuildOrderBy(opts.SortMode)
 	resp, err := c.findOne(ctx, token, filter, orderBy)
 	if err != nil {
 		if rl, ok := err.(*RateLimitError); ok {
@@ -599,6 +725,7 @@ func (c *Client) FetchLobbies(ctx context.Context, opts QueryOptions) (*SearchRe
 
 	return &SearchResult{
 		Lobbies:      lobbies,
+		RawCount:     len(resp.Data.Lobbies),
 		TotalMatched: resp.Data.Pagination.TotalMatchedLobbyCount,
 		FetchedAt:    time.Now(),
 	}, nil

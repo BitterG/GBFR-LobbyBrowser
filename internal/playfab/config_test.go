@@ -130,7 +130,7 @@ func TestBuildFilter(t *testing.T) {
 		OnlyNoPassword: true,
 		HideFull:       true,
 	})
-	want := "lobby/membershipLock eq 'Unlocked' and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555'"
+	want := "lobby/membershipLock eq 'Unlocked' and number_key22 eq 0 and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555'"
 	if got != want {
 		t.Fatalf("BuildFilter(mode=0) = %q, want %q", got, want)
 	}
@@ -140,15 +140,69 @@ func TestBuildFilter(t *testing.T) {
 		OnlyUnlocked:   true,
 		OnlyNoPassword: true,
 		HideFull:       true,
+		RegionFilter:   "亚洲",
+		QuestID:        4223776,
 	})
-	wantQuest := "lobby/membershipLock eq 'Unlocked' and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555' and number_key9 eq 1 and number_key22 eq 0"
+	wantQuest := "lobby/membershipLock eq 'Unlocked' and number_key22 eq 0 and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555' and number_key9 eq 1 and number_key19 eq 3 and number_key12 eq 4223776"
 	if gotQuest != wantQuest {
 		t.Fatalf("BuildFilter(mode=1) = %q, want %q", gotQuest, wantQuest)
 	}
 
-	gotFree := BuildFilter(QueryOptions{RoomMode: 2})
-	if gotFree != "number_key9 eq 0" {
-		t.Fatalf("BuildFilter(mode=2) = %q, want number_key9 eq 0", gotFree)
+	gotFree := BuildFilter(QueryOptions{
+		RoomMode:     2,
+		RegionFilter: "其他",
+		Purpose:      2,
+		PlayStyle:    3,
+	})
+	wantFree := "number_key9 eq 0 and number_key5 gt 4 and number_key3 eq 2 and number_key4 eq 3"
+	if gotFree != wantFree {
+		t.Fatalf("BuildFilter(mode=2) = %q, want %q", gotFree, wantFree)
+	}
+
+	gotRange := BuildFilter(QueryOptions{
+		QuestIDMin: 0x407000,
+		QuestIDMax: 0x407FFF,
+		MinPlayers: 2,
+		MaxPlayers: 3,
+		MinPower:   10000,
+		MaxPower:   45000,
+	})
+	wantRange := "number_key12 ge 4222976 and number_key12 le 4227071 and lobby/memberCount ge 2 and lobby/memberCount le 3 and number_key15 ge 10000 and number_key15 le 45000"
+	if gotRange != wantRange {
+		t.Fatalf("BuildFilter(range) = %q, want %q", gotRange, wantRange)
+	}
+
+	// Exact SessionID / LobbyID shortcuts bypass lock/password/mode filters and sanitize quotes.
+	gotSid := BuildFilter(QueryOptions{
+		RoomMode:     1,
+		OnlyUnlocked: true,
+		SessionID:    " 18r6'sgxl-alf0w02c ",
+	})
+	if gotSid != "string_key2 eq '18R6SGXLALF0W02C'" {
+		t.Fatalf("BuildFilter(SessionID) = %q", gotSid)
+	}
+
+	gotLid := BuildFilter(QueryOptions{
+		OnlyUnlocked: true,
+		LobbyID:      "71f9619d-c4fe.r-20260323'drop",
+	})
+	if gotLid != "string_key1 eq '71f9619d-c4fe.r-20260323drop'" {
+		t.Fatalf("BuildFilter(LobbyID) = %q", gotLid)
+	}
+}
+
+func TestBuildOrderBy(t *testing.T) {
+	cases := map[ServerSort]string{
+		SortNewest:      "",
+		SortPlayersDesc: "lobby/memberCount desc",
+		SortPlayersAsc:  "lobby/memberCount asc",
+		SortPowerDesc:   "number_key15 desc",
+		SortPowerAsc:    "number_key15 asc",
+	}
+	for mode, want := range cases {
+		if got := BuildOrderBy(mode); got != want {
+			t.Fatalf("BuildOrderBy(%v) = %q, want %q", mode, got, want)
+		}
 	}
 }
 
@@ -165,6 +219,8 @@ func TestFetchLobbiesSingleCallAndRateLimit(t *testing.T) {
 			findCalls.Add(1)
 			var body map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&body)
+			capturedFilter = ""
+			capturedOrder = ""
 			if f, ok := body["Filter"].(string); ok {
 				capturedFilter = f
 			}
@@ -193,11 +249,25 @@ func TestFetchLobbiesSingleCallAndRateLimit(t *testing.T) {
 	if findCalls.Load() != 1 {
 		t.Fatalf("expected exactly 1 FindLobbies call, got %d", findCalls.Load())
 	}
-	if capturedOrder != "lobby/memberCount desc" {
-		t.Fatalf("OrderBy = %q", capturedOrder)
+	if capturedOrder != "" {
+		t.Fatalf("default SortNewest OrderBy = %q, want empty", capturedOrder)
 	}
-	if capturedFilter == "" || len(res.Lobbies) != 1 || res.Lobbies[0].SessionID != "ABCD1234EFGH5678" {
+	if capturedFilter == "" || len(res.Lobbies) != 1 || res.RawCount != 1 || res.Lobbies[0].SessionID != "ABCD1234EFGH5678" {
 		t.Fatalf("unexpected filter/result: %q / %+v", capturedFilter, res)
+	}
+	if c.RateLimitCooldownRemaining() != 0 {
+		t.Fatalf("expected RateLimitCooldownRemaining=0 after normal pacing, got %v", c.RateLimitCooldownRemaining())
+	}
+
+	// Verify explicit SortPlayersDesc sends lobby/memberCount desc
+	c.mu.Lock()
+	c.lastFindAt = time.Time{}
+	c.mu.Unlock()
+	if _, err := c.FetchLobbies(context.Background(), QueryOptions{SortMode: SortPlayersDesc}); err != nil {
+		t.Fatalf("FetchLobbies(SortPlayersDesc) failed: %v", err)
+	}
+	if capturedOrder != "lobby/memberCount desc" {
+		t.Fatalf("SortPlayersDesc OrderBy = %q, want lobby/memberCount desc", capturedOrder)
 	}
 
 	// Simulate clearing pacing guard and receiving HTTP 429
@@ -214,8 +284,8 @@ func TestFetchLobbiesSingleCallAndRateLimit(t *testing.T) {
 	if rl.RetryAfter != 42*time.Second {
 		t.Fatalf("RetryAfter = %v, want 42s", rl.RetryAfter)
 	}
-	if c.CooldownRemaining() <= 35*time.Second {
-		t.Fatalf("expected CooldownRemaining > 35s, got %v", c.CooldownRemaining())
+	if c.CooldownRemaining() <= 35*time.Second || c.RateLimitCooldownRemaining() <= 35*time.Second {
+		t.Fatalf("expected CooldownRemaining & RateLimitCooldownRemaining > 35s, got %v / %v", c.CooldownRemaining(), c.RateLimitCooldownRemaining())
 	}
 
 	// Subsequent call must be blocked locally without hitting HTTP server

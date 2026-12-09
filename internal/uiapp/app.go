@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gbfr-lobby-browser/internal/config"
+	"gbfr-lobby-browser/internal/gamedata"
 	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 )
@@ -101,7 +103,13 @@ type AppOptions struct {
 	OpenURL      func(string) error
 	Settings     config.Settings
 	SaveSettings func(config.Settings) error
+	RunOnMain    func(func())
 }
+
+// DefaultPageSize is the number of lobby rows shown per UI page.
+const DefaultPageSize = 20
+
+const filterSyncDebounce = 450 * time.Millisecond
 
 var regionOptions = []string{
 	"全部地区",
@@ -111,6 +119,25 @@ var regionOptions = []string{
 	"北美",
 	"欧洲",
 	"其他",
+}
+
+var serverSortOptions = []string{
+	"最新房间",
+	"人数最多",
+	"空位最多",
+	"战力最高",
+	"战力最低",
+}
+
+type batchBounds struct {
+	minPlayers int
+	maxPlayers int
+	minPower   int
+	maxPower   int
+}
+
+type rateLimitReporter interface {
+	RateLimitCooldownRemaining() time.Duration
 }
 
 // AppState holds the UI state and coordinates background PlayFab and bridge queries.
@@ -126,6 +153,7 @@ type AppState struct {
 	theme        *ui.Theme
 	settings     config.Settings
 	saveSettings func(config.Settings) error
+	runOnMain    func(func())
 
 	settingsOpen bool
 
@@ -150,22 +178,38 @@ type AppState struct {
 	allLobbies  []playfab.Lobby
 	viewLobbies []playfab.Lobby
 
-	// Filters
-	searchQuery    string
-	roomMode       int // 0=全部, 1=任务匹配, 2=自由大厅
-	platSteam      bool
-	platPS5        bool
-	platPS4        bool
-	platSwitch     bool
-	regionFilter   string
-	onlyUnlocked   bool
-	onlyNoPassword bool
-	hideFull       bool
-	autoRefresh    bool
+	// Pagination & multi-batch server paging
+	pageSize        int
+	currentPage     int
+	serverExhausted bool
+	usedBatchKeys   map[string]bool
+	lastBatchStats  batchBounds
 
-	tableState  ui.ListState
-	selectedIdx int
-	sortOrder   ui.SortOrder
+	// Filters & true server search
+	searchQuery     string
+	appliedSearch   ServerSearchSpec
+	roomMode        int // 0=全部, 1=任务匹配, 2=自由大厅
+	platSteam       bool
+	platPS5         bool
+	platPS4         bool
+	platSwitch      bool
+	regionFilter    string
+	serverSortLabel string
+	onlyUnlocked    bool
+	onlyNoPassword  bool
+	hideFull        bool
+	autoRefresh     bool
+
+	// Debounced cooldown-aware server filter sync
+	syncPending bool
+	syncDueAt   time.Time
+	syncSeq     uint64
+	syncTimer   *time.Timer
+
+	tableState      ui.ListState
+	selectedIdx     int
+	sortOrder       ui.SortOrder
+	lastAppliedSort ui.SortOrder
 
 	stopAuto chan struct{}
 	closed   atomic.Bool
@@ -186,41 +230,51 @@ func NewAppState(opts AppOptions) *AppState {
 	if saveFn == nil {
 		saveFn = config.Save
 	}
+	runOnMain := opts.RunOnMain
+	if runOnMain == nil {
+		runOnMain = mygo.RunOnMain
+	}
 	a := &AppState{
-		fetcher:        opts.Fetcher,
-		bridge:         opts.Bridge,
-		party:          opts.Party,
-		focusGame:      opts.FocusGame,
-		steamID:        opts.SteamID,
-		copyFn:         copyFn,
-		openURL:        opts.OpenURL,
-		theme:          GBFRThemeWithFontSize(settings.FontSize),
-		settings:       settings,
-		saveSettings:   saveFn,
-		titleID:        titleID,
-		roomMode:       0, // 默认显示全部房间（含任务匹配）
-		platSteam:      true,
-		platPS5:        true,
-		platPS4:        true,
-		platSwitch:     true,
-		regionFilter:   "全部地区",
-		onlyUnlocked:   true,
-		onlyNoPassword: true,
-		hideFull:       true,
-		selectedIdx:    -1,
-		sortOrder:      ui.SortOrder{Column: "players", Descending: true},
-		stopAuto:       make(chan struct{}),
+		fetcher:         opts.Fetcher,
+		bridge:          opts.Bridge,
+		party:           opts.Party,
+		focusGame:       opts.FocusGame,
+		steamID:         opts.SteamID,
+		copyFn:          copyFn,
+		openURL:         opts.OpenURL,
+		theme:           GBFRThemeWithFontSize(settings.FontSize),
+		settings:        settings,
+		saveSettings:    saveFn,
+		runOnMain:       runOnMain,
+		titleID:         titleID,
+		pageSize:        DefaultPageSize,
+		currentPage:     1,
+		roomMode:        0, // 默认显示全部房间（含任务匹配）
+		platSteam:       true,
+		platPS5:         true,
+		platPS4:         true,
+		platSwitch:      true,
+		regionFilter:    "全部地区",
+		serverSortLabel: "最新房间",
+		onlyUnlocked:    true,
+		onlyNoPassword:  true,
+		hideFull:        true,
+		selectedIdx:     -1,
+		sortOrder:       ui.SortOrder{},
+		stopAuto:        make(chan struct{}),
 	}
 	a.overlayFactory = a.createDefaultOverlayWindow
 	a.tableState.Key = func(row int) any {
-		if row >= 0 && row < len(a.viewLobbies) {
-			return a.viewLobbies[row].LobbyID
+		page := a.pageLobbies()
+		if row >= 0 && row < len(page) {
+			return page[row].LobbyID
 		}
 		return row
 	}
 	a.tableState.Label = func(row int) string {
-		if row >= 0 && row < len(a.viewLobbies) {
-			return a.viewLobbies[row].QuestName
+		page := a.pageLobbies()
+		if row >= 0 && row < len(page) {
+			return page[row].QuestName
 		}
 		return ""
 	}
@@ -303,7 +357,217 @@ func (a *AppState) SetLobbies(lobbies []playfab.Lobby, totalMatched int) {
 	a.allLobbies = append([]playfab.Lobby(nil), lobbies...)
 	a.totalMatched = totalMatched
 	a.lastUpdated = time.Now()
+	a.currentPage = 1
+	a.lastBatchStats = computeBatchBounds(lobbies)
+	a.usedBatchKeys = map[string]bool{batchKey(a.baseQueryOptions()): true}
+	a.serverExhausted = len(lobbies) < 50 || len(lobbies) >= totalMatched || a.appliedSearch.IsExactID()
 	a.ApplyFilters()
+}
+
+// TotalPages returns the number of locally available UI pages (at least 1).
+func (a *AppState) TotalPages() int {
+	if a.pageSize <= 0 {
+		a.pageSize = DefaultPageSize
+	}
+	if len(a.viewLobbies) == 0 {
+		return 1
+	}
+	return (len(a.viewLobbies) + a.pageSize - 1) / a.pageSize
+}
+
+func (a *AppState) pageLobbies() []playfab.Lobby {
+	if len(a.viewLobbies) == 0 {
+		return nil
+	}
+	ps := a.pageSize
+	if ps <= 0 {
+		ps = DefaultPageSize
+	}
+	page := a.currentPage
+	if page < 1 {
+		page = 1
+	}
+	start := (page - 1) * ps
+	if start >= len(a.viewLobbies) {
+		return nil
+	}
+	end := start + ps
+	if end > len(a.viewLobbies) {
+		end = len(a.viewLobbies)
+	}
+	return a.viewLobbies[start:end]
+}
+
+func (a *AppState) selectedLobby() (playfab.Lobby, bool) {
+	page := a.pageLobbies()
+	if a.selectedIdx < 0 || a.selectedIdx >= len(page) {
+		return playfab.Lobby{}, false
+	}
+	return page[a.selectedIdx], true
+}
+
+// CanLoadMoreFromServer reports whether PlayFab has more matched lobbies beyond the loaded pool.
+func (a *AppState) CanLoadMoreFromServer() bool {
+	return a.fetcher != nil && !a.serverExhausted && a.totalMatched > len(a.allLobbies)
+}
+
+// PrevPage moves back one UI page without making any network requests.
+func (a *AppState) PrevPage() {
+	if a.currentPage <= 1 {
+		return
+	}
+	a.currentPage--
+	a.selectedIdx = -1
+	a.tableState.ScrollTo(0, ui.Start)
+	a.invalidate()
+}
+
+// NextPage advances locally when more loaded pages exist, or fetches 1 server batch on demand.
+func (a *AppState) NextPage() {
+	if a.currentPage < a.TotalPages() {
+		a.currentPage++
+		a.selectedIdx = -1
+		a.tableState.ScrollTo(0, ui.Start)
+		a.invalidate()
+		return
+	}
+	if a.CanLoadMoreFromServer() {
+		a.fetchNextServerBatch()
+	}
+}
+
+func (a *AppState) serverSortMode() playfab.ServerSort {
+	switch a.serverSortLabel {
+	case "人数最多":
+		return playfab.SortPlayersDesc
+	case "空位最多":
+		return playfab.SortPlayersAsc
+	case "战力最高":
+		return playfab.SortPowerDesc
+	case "战力最低":
+		return playfab.SortPowerAsc
+	default:
+		return playfab.SortNewest
+	}
+}
+
+func (a *AppState) baseQueryOptions() playfab.QueryOptions {
+	opts := playfab.QueryOptions{
+		RoomMode:       a.roomMode,
+		OnlyUnlocked:   a.onlyUnlocked,
+		OnlyNoPassword: a.onlyNoPassword,
+		HideFull:       a.hideFull,
+		RegionFilter:   a.regionFilter,
+		SortMode:       a.serverSortMode(),
+	}
+	a.appliedSearch.ApplyToQuery(&opts)
+	return opts
+}
+
+func batchKey(opts playfab.QueryOptions) string {
+	return playfab.BuildFilter(opts) + "|" + playfab.BuildOrderBy(opts.SortMode)
+}
+
+func computeBatchBounds(lobbies []playfab.Lobby) batchBounds {
+	var b batchBounds
+	for _, lb := range lobbies {
+		if lb.CurrentPlayers > 0 {
+			if b.minPlayers == 0 || lb.CurrentPlayers < b.minPlayers {
+				b.minPlayers = lb.CurrentPlayers
+			}
+			if lb.CurrentPlayers > b.maxPlayers {
+				b.maxPlayers = lb.CurrentPlayers
+			}
+		}
+		if lb.Power > 0 {
+			if b.minPower == 0 || lb.Power < b.minPower {
+				b.minPower = lb.Power
+			}
+			if lb.Power > b.maxPower {
+				b.maxPower = lb.Power
+			}
+		}
+	}
+	return b
+}
+
+func (a *AppState) nextBatchCandidates(base playfab.QueryOptions) []playfab.QueryOptions {
+	if a.appliedSearch.IsExactID() {
+		return nil
+	}
+	var cands []playfab.QueryOptions
+	// 1. Keyset cursor continuation along active ServerSort
+	switch base.SortMode {
+	case playfab.SortPlayersDesc:
+		if a.lastBatchStats.minPlayers > 1 {
+			c := base
+			c.MaxPlayers = a.lastBatchStats.minPlayers - 1
+			cands = append(cands, c)
+		}
+	case playfab.SortPlayersAsc:
+		if a.lastBatchStats.maxPlayers > 0 && a.lastBatchStats.maxPlayers < 4 {
+			c := base
+			c.MinPlayers = a.lastBatchStats.maxPlayers + 1
+			cands = append(cands, c)
+		}
+	case playfab.SortPowerDesc:
+		if a.lastBatchStats.minPower > 1 {
+			c := base
+			c.MaxPower = a.lastBatchStats.minPower - 1
+			cands = append(cands, c)
+		}
+	case playfab.SortPowerAsc:
+		if a.lastBatchStats.maxPower > 0 {
+			c := base
+			c.MinPower = a.lastBatchStats.maxPower + 1
+			cands = append(cands, c)
+		}
+	}
+
+	// 2. Orthogonal server OrderBy projections
+	for _, sm := range []playfab.ServerSort{
+		playfab.SortNewest,
+		playfab.SortPlayersDesc,
+		playfab.SortPlayersAsc,
+		playfab.SortPowerDesc,
+		playfab.SortPowerAsc,
+	} {
+		c := base
+		c.SortMode = sm
+		cands = append(cands, c)
+	}
+
+	// 3. Minority room-type split when querying all rooms without quest/purpose/style filter
+	if base.RoomMode == 0 && base.QuestID == 0 && base.QuestIDMin == 0 && base.QuestIDMax == 0 && base.Purpose == 0 && base.PlayStyle == 0 {
+		questCnt, freeCnt := 0, 0
+		for _, lb := range a.allLobbies {
+			if lb.IsQuestMatch {
+				questCnt++
+			} else {
+				freeCnt++
+			}
+		}
+		firstMode, secondMode := 1, 2
+		if freeCnt < questCnt {
+			firstMode, secondMode = 2, 1
+		}
+		c1 := base
+		c1.RoomMode = firstMode
+		c2 := base
+		c2.RoomMode = secondMode
+		cands = append(cands, c1, c2)
+	}
+	return cands
+}
+
+func (a *AppState) pickNextBatchOptions(base playfab.QueryOptions) (playfab.QueryOptions, string, bool) {
+	for _, cand := range a.nextBatchCandidates(base) {
+		k := batchKey(cand)
+		if !a.usedBatchKeys[k] {
+			return cand, k, true
+		}
+	}
+	return playfab.QueryOptions{}, "", false
 }
 
 // SetBridgeReady updates the cached bridge readiness state (primarily for tests).
@@ -334,6 +598,19 @@ func (a *AppState) cooldownSeconds() int {
 	return int((rem + time.Second - 1) / time.Second)
 }
 
+func (a *AppState) rateLimitBannerSeconds() int {
+	rem := time.Until(a.cooldownUntil)
+	if rep, ok := a.fetcher.(rateLimitReporter); ok {
+		if fRem := rep.RateLimitCooldownRemaining(); fRem > rem {
+			rem = fRem
+		}
+	}
+	if rem <= 0 {
+		return 0
+	}
+	return int((rem + time.Second - 1) / time.Second)
+}
+
 // StartAutoRefreshLoop runs a background 1s countdown / 30s auto-refresh loop.
 func (a *AppState) StartAutoRefreshLoop() {
 	go func() {
@@ -354,13 +631,18 @@ func (a *AppState) StartAutoRefreshLoop() {
 				if runRefresh {
 					ticks = 0
 				}
-				mygo.RunOnMain(func() {
+				a.runOnMain(func() {
 					cd := a.cooldownSeconds()
 					if cd > 0 || wasCooling {
 						wasCooling = cd > 0
 						a.invalidate()
 					}
-					if runRefresh && a.autoRefresh && !a.loading && cd == 0 {
+					if a.syncPending && !a.loading && cd == 0 && !time.Now().Before(a.syncDueAt) {
+						a.syncPending = false
+						a.Refresh()
+						return
+					}
+					if runRefresh && a.autoRefresh && !a.loading && cd == 0 && a.currentPage == 1 {
 						a.Refresh()
 					}
 				})
@@ -372,6 +654,10 @@ func (a *AppState) StartAutoRefreshLoop() {
 // Shutdown stops background loops and closes the overlay window if open.
 func (a *AppState) Shutdown() {
 	if a.closed.CompareAndSwap(false, true) {
+		if a.syncTimer != nil {
+			a.syncTimer.Stop()
+			a.syncTimer = nil
+		}
 		close(a.stopAuto)
 		a.stopOverlayPolling()
 		if a.overlayWin != nil {
@@ -394,12 +680,137 @@ func (a *AppState) CheckBridge() {
 			return
 		}
 		ready := err == nil && st != nil && st.OK && st.Ready && st.HasHook
-		mygo.RunOnMain(func() {
+		a.runOnMain(func() {
 			a.bridgeChecked = true
 			a.bridgeReady = ready
 			a.invalidate()
 		})
 	}()
+}
+
+func (a *AppState) scheduleServerSync(delay time.Duration) {
+	if a.fetcher == nil || a.closed.Load() {
+		return
+	}
+	wait := delay
+	if wait < 0 {
+		wait = 0
+	}
+	if rem := time.Until(a.cooldownUntil); rem > wait {
+		wait = rem
+	}
+	if fRem := a.fetcher.CooldownRemaining(); fRem > wait {
+		wait = fRem
+	}
+	a.syncSeq++
+	seq := a.syncSeq
+	a.syncPending = true
+	a.syncDueAt = time.Now().Add(wait)
+	if a.syncTimer != nil {
+		a.syncTimer.Stop()
+	}
+	a.syncTimer = time.AfterFunc(wait, func() {
+		if a.closed.Load() {
+			return
+		}
+		a.runOnMain(func() {
+			if a.closed.Load() || !a.syncPending || a.syncSeq != seq {
+				return
+			}
+			if a.loading {
+				a.scheduleServerSync(250 * time.Millisecond)
+				return
+			}
+			if cd := a.cooldownSeconds(); cd > 0 {
+				a.scheduleServerSync(time.Duration(cd) * time.Second)
+				return
+			}
+			a.syncPending = false
+			a.Refresh()
+		})
+	})
+	a.invalidate()
+}
+
+func (a *AppState) onServerFilterChanged() {
+	a.currentPage = 1
+	a.selectedIdx = -1
+	a.ApplyFilters()
+	if a.fetcher != nil {
+		a.scheduleServerSync(filterSyncDebounce)
+	}
+}
+
+func (a *AppState) onSearchQueryEdited() {
+	a.currentPage = 1
+	a.selectedIdx = -1
+	a.ApplyFilters()
+	if strings.TrimSpace(a.searchQuery) == "" && a.appliedSearch.Active {
+		a.appliedSearch = ServerSearchSpec{}
+		a.ApplyFilters()
+		if a.fetcher != nil {
+			a.scheduleServerSync(filterSyncDebounce)
+		}
+	}
+}
+
+// TriggerServerSearch resolves searchQuery into a PlayFab server query (1 call) or falls back to local filter.
+func (a *AppState) TriggerServerSearch() {
+	spec := ResolveSearchSpec(a.searchQuery)
+	a.appliedSearch = spec
+	a.currentPage = 1
+	a.selectedIdx = -1
+	a.syncPending = false
+	a.ApplyFilters()
+
+	if a.fetcher == nil {
+		a.invalidate()
+		return
+	}
+	if spec.Active && !spec.ServerMatch {
+		a.pendingToast = "房主昵称不支持服务端直搜，正在刷新最新房间并在本地筛选（可翻页加载更多）"
+	}
+	if a.loading || a.cooldownSeconds() > 0 {
+		if spec.ServerMatch {
+			a.pendingToast = fmt.Sprintf("已记录全服搜索「%s」，冷却结束后自动查询", spec.Summary)
+		}
+		a.scheduleServerSync(0)
+		return
+	}
+	a.Refresh()
+}
+
+// SearchByQuest pins a specific quest candidate for exact PlayFab server search (number_key12 eq ID).
+func (a *AppState) SearchByQuest(q gamedata.QuestInfo) {
+	a.searchQuery = q.Name
+	a.appliedSearch = ServerSearchSpec{
+		RawQuery:    q.Name,
+		Active:      true,
+		ServerMatch: true,
+		Summary:     fmt.Sprintf("%s (#%s)", q.Name, q.Hex),
+		QuestID:     q.ID,
+	}
+	a.currentPage = 1
+	a.selectedIdx = -1
+	a.syncPending = false
+	a.ApplyFilters()
+	if a.fetcher == nil {
+		a.invalidate()
+		return
+	}
+	if a.loading || a.cooldownSeconds() > 0 {
+		a.pendingToast = fmt.Sprintf("已选择任务「%s」，冷却结束后自动全服查询", q.Name)
+		a.scheduleServerSync(0)
+		return
+	}
+	a.Refresh()
+}
+
+// ClearServerSearch resets search input and server search filters, then schedules a sync.
+func (a *AppState) ClearServerSearch() {
+	a.searchQuery = ""
+	a.appliedSearch = ServerSearchSpec{}
+	a.onServerFilterChanged()
 }
 
 // Refresh starts an asynchronous PlayFab lobby fetch and probes bridge health. Must be called on main thread.
@@ -414,15 +825,17 @@ func (a *AppState) Refresh() {
 		return
 	}
 
-	opts := playfab.QueryOptions{
-		RoomMode:       a.roomMode,
-		OnlyUnlocked:   a.onlyUnlocked,
-		OnlyNoPassword: a.onlyNoPassword,
-		HideFull:       a.hideFull,
+	opts := a.baseQueryOptions()
+	a.syncPending = false
+	a.syncSeq++
+	if a.syncTimer != nil {
+		a.syncTimer.Stop()
+		a.syncTimer = nil
 	}
-
 	a.loading = true
 	a.errText = ""
+	a.usedBatchKeys = map[string]bool{batchKey(opts): true}
+	a.serverExhausted = false
 	a.invalidate()
 
 	go func() {
@@ -432,7 +845,7 @@ func (a *AppState) Refresh() {
 		if a.closed.Load() {
 			return
 		}
-		mygo.RunOnMain(func() {
+		a.runOnMain(func() {
 			a.loading = false
 			a.titleID = a.fetcher.TitleID()
 			if err != nil {
@@ -453,23 +866,142 @@ func (a *AppState) Refresh() {
 			a.allLobbies = res.Lobbies
 			a.totalMatched = res.TotalMatched
 			a.lastUpdated = res.FetchedAt
+			a.lastBatchStats = computeBatchBounds(res.Lobbies)
+			rawCount := res.RawCount
+			if rawCount == 0 {
+				rawCount = len(res.Lobbies)
+			}
+			a.serverExhausted = rawCount < 50 || len(a.allLobbies) >= res.TotalMatched || a.appliedSearch.IsExactID()
+			a.currentPage = 1
+			a.selectedIdx = -1
 			a.ApplyFilters()
+			a.tableState.ScrollTo(0, ui.Start)
 			a.invalidate()
 		})
 	}()
 }
 
-// ApplyFilters filters allLobbies into viewLobbies and applies current sorting.
+func (a *AppState) fetchNextServerBatch() {
+	if a.loading || a.fetcher == nil || !a.CanLoadMoreFromServer() {
+		return
+	}
+	if cd := a.cooldownSeconds(); cd > 0 {
+		a.pendingToast = fmt.Sprintf("PlayFab 请求间隔保护中，请等待 %d 秒后再加载下一页", cd)
+		a.invalidate()
+		return
+	}
+
+	base := a.baseQueryOptions()
+	if a.usedBatchKeys == nil {
+		a.usedBatchKeys = map[string]bool{batchKey(base): true}
+	}
+	cand, key, ok := a.pickNextBatchOptions(base)
+	if !ok {
+		a.serverExhausted = true
+		a.pendingToast = "已加载当前筛选下可获取的全部房间"
+		a.invalidate()
+		return
+	}
+
+	prevPage := a.currentPage
+	baseFilter := playfab.BuildFilter(base)
+	a.usedBatchKeys[key] = true
+	a.loading = true
+	a.errText = ""
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		res, err := a.fetcher.FetchLobbies(ctx, cand)
+		if a.closed.Load() {
+			return
+		}
+		a.runOnMain(func() {
+			a.loading = false
+			a.titleID = a.fetcher.TitleID()
+			if err != nil {
+				delete(a.usedBatchKeys, key)
+				var rl *playfab.RateLimitError
+				if errors.As(err, &rl) {
+					a.cooldownUntil = time.Now().Add(rl.RetryAfter)
+					a.errText = ""
+					a.pendingToast = fmt.Sprintf("PlayFab 频率限制冷却中，请等待 %d 秒后再翻页加载", a.cooldownSeconds())
+					a.invalidate()
+					return
+				}
+				a.errText = err.Error()
+				a.invalidate()
+				return
+			}
+
+			a.errText = ""
+			a.cooldownUntil = time.Time{}
+			a.lastUpdated = res.FetchedAt
+			a.lastBatchStats = computeBatchBounds(res.Lobbies)
+
+			seen := make(map[string]struct{}, len(a.allLobbies))
+			for _, lb := range a.allLobbies {
+				seen[lb.LobbyID] = struct{}{}
+			}
+			added := 0
+			for _, lb := range res.Lobbies {
+				if lb.LobbyID == "" {
+					continue
+				}
+				if _, exists := seen[lb.LobbyID]; exists {
+					continue
+				}
+				seen[lb.LobbyID] = struct{}{}
+				a.allLobbies = append(a.allLobbies, lb)
+				added++
+			}
+			if playfab.BuildFilter(cand) == baseFilter && res.TotalMatched > 0 {
+				a.totalMatched = res.TotalMatched
+			}
+
+			_, _, moreSlices := a.pickNextBatchOptions(a.baseQueryOptions())
+			if len(a.allLobbies) >= a.totalMatched || !moreSlices {
+				a.serverExhausted = true
+			}
+
+			a.ApplyFilters()
+			if a.TotalPages() > prevPage {
+				a.currentPage = prevPage + 1
+				a.selectedIdx = -1
+				a.tableState.ScrollTo(0, ui.Start)
+			} else if added == 0 {
+				a.pendingToast = "本批未发现更多新房间，可尝试输入任务名或会话ID进行全服精确搜索"
+			}
+			a.invalidate()
+		})
+	}()
+}
+
+// ApplyFilters filters allLobbies into viewLobbies, applies sorting, and clamps pagination.
 func (a *AppState) ApplyFilters() {
 	var selectedID string
-	if a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
-		selectedID = a.viewLobbies[a.selectedIdx].LobbyID
+	if lb, ok := a.selectedLobby(); ok {
+		selectedID = lb.LobbyID
+	}
+
+	if a.sortOrder != a.lastAppliedSort {
+		a.currentPage = 1
+		a.lastAppliedSort = a.sortOrder
 	}
 
 	q := strings.ToLower(strings.TrimSpace(a.searchQuery))
-	out := make([]playfab.Lobby, 0, len(a.allLobbies))
+	exactIDActive := a.appliedSearch.Active && a.appliedSearch.IsExactID() &&
+		strings.EqualFold(strings.TrimSpace(a.searchQuery), strings.TrimSpace(a.appliedSearch.RawQuery))
+	serverSearchActive := a.appliedSearch.Active && a.appliedSearch.ServerMatch &&
+		strings.EqualFold(strings.TrimSpace(a.searchQuery), strings.TrimSpace(a.appliedSearch.RawQuery))
 
+	out := make([]playfab.Lobby, 0, len(a.allLobbies))
 	for _, lb := range a.allLobbies {
+		if exactIDActive && a.appliedSearch.MatchesLobby(lb) {
+			out = append(out, lb)
+			continue
+		}
 		if a.roomMode == 1 && !lb.IsQuestMatch {
 			continue
 		}
@@ -491,8 +1023,14 @@ func (a *AppState) ApplyFilters() {
 		if !a.regionAllowed(lb.RegionLabel) {
 			continue
 		}
-		if q != "" && !matchesQuery(lb, q) {
-			continue
+		if q != "" {
+			if serverSearchActive {
+				if !a.appliedSearch.MatchesLobby(lb) {
+					continue
+				}
+			} else if !matchesQuery(lb, q) {
+				continue
+			}
 		}
 		out = append(out, lb)
 	}
@@ -500,9 +1038,17 @@ func (a *AppState) ApplyFilters() {
 	a.sortLobbies(out)
 	a.viewLobbies = out
 
+	totalPages := a.TotalPages()
+	if a.currentPage < 1 {
+		a.currentPage = 1
+	} else if a.currentPage > totalPages {
+		a.currentPage = totalPages
+	}
+
 	a.selectedIdx = -1
 	if selectedID != "" {
-		for i, lb := range out {
+		page := a.pageLobbies()
+		for i, lb := range page {
 			if lb.LobbyID == selectedID {
 				a.selectedIdx = i
 				break
@@ -538,18 +1084,31 @@ func (a *AppState) regionAllowed(label string) bool {
 }
 
 func matchesQuery(lb playfab.Lobby, q string) bool {
+	questIDStr := ""
+	if lb.QuestID > 0 {
+		questIDStr = strconv.Itoa(lb.QuestID)
+	}
+	questHexPrefixed := ""
+	if lb.QuestHex != "" {
+		questHexPrefixed = "#" + lb.QuestHex
+	}
 	fields := []string{
 		lb.QuestName,
 		lb.QuestHex,
+		questHexPrefixed,
+		questIDStr,
 		lb.DifficultyLabel,
 		lb.LeaderName,
 		lb.LeaderUserName,
 		lb.SessionID,
+		lb.LobbyID,
 		lb.PlatformLabel,
 		lb.RegionLabel,
+		lb.PurposeLabel,
+		lb.PlayStyleLabel,
 	}
 	for _, f := range fields {
-		if strings.Contains(strings.ToLower(f), q) {
+		if f != "" && strings.Contains(strings.ToLower(f), q) {
 			return true
 		}
 	}
@@ -558,6 +1117,9 @@ func matchesQuery(lb playfab.Lobby, q string) bool {
 
 func (a *AppState) sortLobbies(list []playfab.Lobby) {
 	col := a.sortOrder.Column
+	if col == "" {
+		return
+	}
 	desc := a.sortOrder.Descending
 	sort.SliceStable(list, func(i, j int) bool {
 		x, y := list[i], list[j]
@@ -582,10 +1144,10 @@ func (a *AppState) sortLobbies(list []playfab.Lobby) {
 		case "leader":
 			cmp = strings.Compare(x.LeaderName, y.LeaderName)
 		default:
-			cmp = intCmp(x.CurrentPlayers, y.CurrentPlayers)
+			return false
 		}
 		if cmp == 0 {
-			cmp = strings.Compare(x.SessionID, y.SessionID)
+			return false
 		}
 		if desc {
 			return cmp > 0
@@ -636,17 +1198,20 @@ func (a *AppState) View(c *ui.Context) {
 	if c.Shortcut(0, ui.KeyF5) {
 		a.Refresh()
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyC) && a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
-		a.copySession(c, a.viewLobbies[a.selectedIdx])
+	if c.Shortcut(ui.Cmd, ui.KeyC) {
+		if lb, ok := a.selectedLobby(); ok {
+			a.copySession(c, lb)
+		}
 	}
 
 	ui.Column(c).Fill().Background(ColWindowBg).Children(func() {
 		a.renderHeader(c)
 		ui.Box(c).Height(1).Background(ColGoldDim)
 		a.renderFilters(c)
+		a.renderSearchAssistBar(c)
 		ui.Box(c).Height(1).Background(ColBorder)
 
-		if cd := a.cooldownSeconds(); cd > 0 {
+		if cd := a.rateLimitBannerSeconds(); cd > 0 {
 			a.renderCooldownBanner(c, cd)
 		} else if a.errText != "" {
 			a.renderErrorBanner(c)
@@ -674,8 +1239,19 @@ func (a *AppState) renderHeader(c *ui.Context) {
 
 		ui.Spacer(c)
 
-		if ui.SearchField(c, &a.searchQuery).Placeholder("搜索任务 / 房主 / 会话ID…").Label("搜索房间").Width(200).Changed() {
-			a.ApplyFilters()
+		sf := ui.SearchField(c, &a.searchQuery).
+			Placeholder("搜任务 / #HEX / 会话ID / 房主…").
+			Label("搜索房间").
+			Width(210 * a.fontScale())
+		if sf.Changed() {
+			a.onSearchQueryEdited()
+		}
+		if sf.Submitted() {
+			a.TriggerServerSearch()
+		}
+
+		if ui.Button(c, "全服搜").Disabled(a.loading || strings.TrimSpace(a.searchQuery) == "").Clicked() {
+			a.TriggerServerSearch()
 		}
 
 		ui.Checkbox(c, &a.autoRefresh, "自动刷新 30s")
@@ -713,8 +1289,17 @@ func (a *AppState) renderStatusPill(c *ui.Context) {
 		bg = ColErrBg
 		fg = ColErrText
 	} else if !a.lastUpdated.IsZero() {
-		text = fmt.Sprintf("PlayFab %s · 全服 %d 房 · 显示 %d 房 · %s",
-			a.titleID, a.totalMatched, len(a.viewLobbies), a.lastUpdated.Format("15:04:05"))
+		switch {
+		case a.appliedSearch.Active && a.appliedSearch.ServerMatch:
+			text = fmt.Sprintf("PlayFab %s · 全服搜匹配 %d 房 · 显示 %d 房 · %s",
+				a.titleID, a.totalMatched, len(a.viewLobbies), a.lastUpdated.Format("15:04:05"))
+		case a.totalMatched > len(a.allLobbies):
+			text = fmt.Sprintf("PlayFab %s · 全服 %d 房 · 已载入 %d / 显示 %d · %s",
+				a.titleID, a.totalMatched, len(a.allLobbies), len(a.viewLobbies), a.lastUpdated.Format("15:04:05"))
+		default:
+			text = fmt.Sprintf("PlayFab %s · 全服 %d 房 · 显示 %d 房 · %s",
+				a.titleID, a.totalMatched, len(a.viewLobbies), a.lastUpdated.Format("15:04:05"))
+		}
 		bg = ColOpenBg
 		fg = ColOpenText
 	} else {
@@ -734,21 +1319,25 @@ func (a *AppState) renderBridgePill(c *ui.Context) {
 func (a *AppState) renderFilters(c *ui.Context) {
 	ui.Row(c).Background(ColPanelBg).Padding(8, 18).Gap(14).Wrap().AlignItems(ui.Center).Children(func() {
 		if ui.Segmented(c, &a.roomMode, "全部房间", "任务匹配", "自由大厅").Label("房间类型").Changed() {
-			a.ApplyFilters()
+			a.onServerFilterChanged()
 		}
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "平台:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
 			if ui.Checkbox(c, &a.platSteam, "Steam").Changed() {
+				a.currentPage = 1
 				a.ApplyFilters()
 			}
 			if ui.Checkbox(c, &a.platPS5, "PS5").Changed() {
+				a.currentPage = 1
 				a.ApplyFilters()
 			}
 			if ui.Checkbox(c, &a.platPS4, "PS4").Changed() {
+				a.currentPage = 1
 				a.ApplyFilters()
 			}
 			if ui.Checkbox(c, &a.platSwitch, "Switch 2").Changed() {
+				a.currentPage = 1
 				a.ApplyFilters()
 			}
 		})
@@ -756,21 +1345,79 @@ func (a *AppState) renderFilters(c *ui.Context) {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "地区:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
 			if ui.Select(c, &a.regionFilter, regionOptions).Label("地区筛选").Width(116 * a.fontScale()).Changed() {
-				a.ApplyFilters()
+				a.onServerFilterChanged()
+			}
+		})
+
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "排序:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
+			if ui.Select(c, &a.serverSortLabel, serverSortOptions).Label("服务端排序").Width(104 * a.fontScale()).Changed() {
+				a.sortOrder = ui.SortOrder{}
+				a.lastAppliedSort = ui.SortOrder{}
+				a.onServerFilterChanged()
 			}
 		})
 
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 			if ui.Checkbox(c, &a.onlyUnlocked, "仅可加入(未锁)").Changed() {
-				a.ApplyFilters()
+				a.onServerFilterChanged()
 			}
 			if ui.Checkbox(c, &a.onlyNoPassword, "仅无密码").Changed() {
-				a.ApplyFilters()
+				a.onServerFilterChanged()
 			}
 			if ui.Checkbox(c, &a.hideFull, "隐藏满员").Changed() {
-				a.ApplyFilters()
+				a.onServerFilterChanged()
 			}
 		})
+	})
+}
+
+func (a *AppState) renderSearchAssistBar(c *ui.Context) {
+	var suggestions []gamedata.QuestInfo
+	if strings.TrimSpace(a.searchQuery) != "" {
+		for _, cand := range gamedata.MatchQuests(a.searchQuery, 4) {
+			if a.appliedSearch.Active && a.appliedSearch.QuestID == cand.ID {
+				continue
+			}
+			suggestions = append(suggestions, cand)
+		}
+	}
+	if !a.appliedSearch.Active && len(suggestions) == 0 && !a.syncPending {
+		return
+	}
+	ui.Box(c).Height(1).Background(ColBorder)
+	ui.Row(c).Background(ColHeaderBg).Padding(6, 18).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
+		if a.appliedSearch.Active {
+			label := "全服搜索: " + a.appliedSearch.Summary
+			bg, fg := ColOpenBg, ColOpenText
+			if !a.appliedSearch.ServerMatch {
+				label = a.appliedSearch.Summary
+				bg, fg = ColPanelBg, ColSilver
+			}
+			pillScaled(c, label, bg, fg, a.fontSize(-2))
+			if ui.Button(c, "清除搜索").Clicked() {
+				a.ClearServerSearch()
+			}
+		}
+		if len(suggestions) > 0 {
+			ui.Text(c, "任务直搜:").FontSize(a.fontSize(-2)).TextColor(ColSilver)
+			for _, cand := range suggestions {
+				cand := cand
+				btnLabel := fmt.Sprintf("%s #%s", cand.Name, cand.Hex)
+				if ui.Button(c.Key("qchip-"+cand.Hex), btnLabel).Disabled(a.loading).Clicked() {
+					a.SearchByQuest(cand)
+				}
+			}
+		}
+		if a.syncPending {
+			ui.Spacer(c)
+			cd := a.cooldownSeconds()
+			if cd > 0 {
+				ui.Textf(c, "筛选已变更，%ds 后自动同步服务器…", cd).FontSize(a.fontSize(-2)).TextColor(ColGoldSoft)
+			} else {
+				ui.Text(c, "筛选已变更，正在同步服务器…").FontSize(a.fontSize(-2)).TextColor(ColGoldSoft)
+			}
+		}
 	})
 }
 
@@ -820,8 +1467,9 @@ func (a *AppState) renderTable(c *ui.Context) {
 		{Title: "操作", ID: "action", Width: 152 * scale, Fixed: true, Align: ui.Center},
 	}
 
-	tbl := ui.Table(c, &a.tableState, cols, len(a.viewLobbies), func(row, col int) {
-		lb := a.viewLobbies[row]
+	page := a.pageLobbies()
+	tbl := ui.Table(c, &a.tableState, cols, len(page), func(row, col int) {
+		lb := page[row]
 		switch col {
 		case 0:
 			if lb.IsQuestMatch {
@@ -885,15 +1533,16 @@ func (a *AppState) renderTable(c *ui.Context) {
 	if tbl.Changed() {
 		a.ApplyFilters()
 	}
-	if tbl.Submitted() && a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
-		a.joinLobby(c, a.viewLobbies[a.selectedIdx])
+	if tbl.Submitted() {
+		if lb, ok := a.selectedLobby(); ok {
+			a.joinLobby(c, lb)
+		}
 	}
 }
 
 func (a *AppState) renderFooter(c *ui.Context) {
 	ui.Row(c).Background(ColHeaderBg).Padding(10, 18).Gap(12).AlignItems(ui.Center).Children(func() {
-		if a.selectedIdx >= 0 && a.selectedIdx < len(a.viewLobbies) {
-			lb := a.viewLobbies[a.selectedIdx]
+		if lb, ok := a.selectedLobby(); ok {
 			ui.Column(c).Gap(2).Grow(1).Children(func() {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, lb.QuestName).Bold().FontSize(a.fontSize(1)).TextColor(ColGoldSoft).SingleLine()
@@ -918,6 +1567,23 @@ func (a *AppState) renderFooter(c *ui.Context) {
 			ui.Text(c, "提示：在游戏内加载 plugin\\xinput9_1_0.dll 后，点击「加入」或双击房间即可直接在游戏进程内进入自由大厅或任务匹配房间").
 				FontSize(a.fontSize(-1)).TextColor(ColSilver).Grow(1)
 		}
+
+		totalPages := a.TotalPages()
+		canMore := a.CanLoadMoreFromServer()
+		pageText := fmt.Sprintf("第 %d / %d 页", a.currentPage, totalPages)
+		if canMore {
+			pageText = fmt.Sprintf("第 %d / %d+ 页", a.currentPage, totalPages)
+		}
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, pageText).FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine()
+			if ui.Button(c, "上一页").Disabled(a.currentPage <= 1).Clicked() {
+				a.PrevPage()
+			}
+			nextDisabled := a.currentPage >= totalPages && (!canMore || a.loading || a.cooldownSeconds() > 0)
+			if ui.Button(c, "下一页").Disabled(nextDisabled).Clicked() {
+				a.NextPage()
+			}
+		})
 	})
 }
 
@@ -995,7 +1661,7 @@ func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 		if a.closed.Load() {
 			return
 		}
-		mygo.RunOnMain(func() {
+		a.runOnMain(func() {
 			a.applyJoinResult(target, displayID, questLabel, err)
 		})
 	}()

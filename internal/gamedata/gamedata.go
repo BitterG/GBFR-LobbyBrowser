@@ -4,6 +4,8 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -18,8 +20,16 @@ type questEntry struct {
 	Text string `json:"text"`
 }
 
+// QuestInfo describes a localized GBFR quest entry indexed by decimal ID and hex code.
+type QuestInfo struct {
+	ID   int
+	Hex  string
+	Name string
+}
+
 var (
 	questNames map[string]string
+	questList  []QuestInfo
 	charNames  map[string]string
 )
 
@@ -32,6 +42,22 @@ func init() {
 			questNames[strings.ToUpper(strings.TrimSpace(k))] = v.Text
 		}
 	}
+	questList = make([]QuestInfo, 0, len(questNames))
+	for hx, name := range questNames {
+		v, err := strconv.ParseInt(hx, 16, 64)
+		if err != nil || v <= 0 {
+			continue
+		}
+		questList = append(questList, QuestInfo{
+			ID:   int(v),
+			Hex:  hx,
+			Name: name,
+		})
+	}
+	// Higher quest IDs correspond to higher endgame tiers (ER/PROUD) and should rank first.
+	sort.Slice(questList, func(i, j int) bool {
+		return questList[i].ID > questList[j].ID
+	})
 
 	rawC := make(map[string]string)
 	_ = json.Unmarshal(charsZHBytes, &rawC)
@@ -190,4 +216,137 @@ func PlayStyleName(s int) string {
 // LookupCharacter returns a Chinese character name by model code (e.g. "PL0000") if known.
 func LookupCharacter(code string) string {
 	return charNames[strings.ToUpper(strings.TrimSpace(code))]
+}
+
+// MatchQuests searches embedded quests by Chinese name or hex code.
+// Exact name/hex matches come first, followed by higher-tier partial matches.
+func MatchQuests(query string, limit int) []QuestInfo {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil
+	}
+	qLower := strings.ToLower(trimmed)
+	hexCand := strings.TrimPrefix(strings.TrimPrefix(qLower, "#"), "0x")
+
+	var out []QuestInfo
+	seen := make(map[int]struct{})
+	add := func(info QuestInfo) bool {
+		if _, ok := seen[info.ID]; ok {
+			return false
+		}
+		seen[info.ID] = struct{}{}
+		out = append(out, info)
+		return limit > 0 && len(out) >= limit
+	}
+
+	for _, info := range questList {
+		if strings.EqualFold(info.Name, trimmed) || (hexCand != "" && strings.EqualFold(info.Hex, hexCand)) {
+			if add(info) {
+				return out
+			}
+		}
+	}
+	for _, info := range questList {
+		nameMatch := strings.Contains(strings.ToLower(info.Name), qLower)
+		hexMatch := len(hexCand) >= 3 && strings.HasPrefix(strings.ToLower(info.Hex), hexCand)
+		if nameMatch || hexMatch {
+			if add(info) {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+func isASCIIHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ParseQuestHexOrID parses an explicit GBFR quest hex code (e.g. "#40B309", "407320", "0x407320"),
+// prefixed hex range (e.g. "#40B3" -> 0x40B300..0x40B3FF), or 7-digit decimal quest ID.
+func ParseQuestHexOrID(raw string) (questID int, minID int, maxID int, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, 0, 0, false
+	}
+	lower := strings.ToLower(s)
+	hasPrefix := false
+	switch {
+	case strings.HasPrefix(lower, "#"):
+		hasPrefix = true
+		s = s[1:]
+	case strings.HasPrefix(lower, "0x"):
+		hasPrefix = true
+		s = s[2:]
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, 0, 0, false
+	}
+
+	if len(s) == 6 && isASCIIHex(s) {
+		v, err := strconv.ParseInt(s, 16, 64)
+		if err == nil && v >= 0x100000 && v <= 0x9FFFFF {
+			return int(v), 0, 0, true
+		}
+	}
+	if hasPrefix && len(s) >= 3 && len(s) < 6 && isASCIIHex(s) {
+		pad := 6 - len(s)
+		minV, err1 := strconv.ParseInt(s+strings.Repeat("0", pad), 16, 64)
+		maxV, err2 := strconv.ParseInt(s+strings.Repeat("F", pad), 16, 64)
+		if err1 == nil && err2 == nil && minV >= 0x100000 && maxV <= 0x9FFFFF {
+			return 0, int(minV), int(maxV), true
+		}
+	}
+	if !hasPrefix && len(s) == 7 && isASCIIDigits(s) {
+		v, err := strconv.Atoi(s)
+		if err == nil && v >= 1000000 && v <= 9999999 {
+			return v, 0, 0, true
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// RegionCodeFromLabel maps a UI region filter label to its GBFR numeric region code.
+// Returns ok=false for "" or "全部地区"; returns (4, true, true) for "其他" (meaning region > 4).
+func RegionCodeFromLabel(label string) (code int, isOther bool, ok bool) {
+	switch strings.TrimSpace(label) {
+	case "", "全部地区":
+		return 0, false, false
+	case "全区/不限":
+		return 0, false, true
+	case "日本":
+		return 1, false, true
+	case "北美":
+		return 2, false, true
+	case "亚洲":
+		return 3, false, true
+	case "欧洲":
+		return 4, false, true
+	case "其他":
+		return 4, true, true
+	default:
+		return 0, false, false
+	}
 }
