@@ -78,7 +78,7 @@ func QuestHex(questID int) string {
 }
 
 // QuestName resolves a decimal quest ID to its Simplified Chinese quest name.
-// Unknown IDs (such as newer Endless Ragnarok 2.0.x quests) fall back to "任务 #<HEX>".
+// Unknown IDs fall back to "任务 #<HEX>".
 func QuestName(questID int) string {
 	if questID <= 0 {
 		return "未指定任务"
@@ -90,11 +90,11 @@ func QuestName(questID int) string {
 	return "任务 #" + hx
 }
 
-// DifficultyFromQuestID returns the GBFR difficulty tier label from questRank or questID.
-func DifficultyFromQuestID(questID int, questRank int) string {
+// DifficultyRank resolves the numeric GBFR difficulty rank (1..11+) from questRank or questID.
+// Standard GBFR quest IDs encode the difficulty tier in the 3rd hex digit of 0x40<R>xxx.
+func DifficultyRank(questID int, questRank int) int {
 	rank := questRank
 	if rank <= 0 && questID > 0 {
-		// Standard GBFR quest IDs encode the difficulty tier in the 3rd hex digit of 0x40<R>xxx.
 		hx := QuestHex(questID)
 		if len(hx) == 6 && strings.HasPrefix(hx, "40") {
 			c := hx[2]
@@ -106,6 +106,14 @@ func DifficultyFromQuestID(questID int, questRank int) string {
 			}
 		}
 	}
+	if rank < 0 {
+		return 0
+	}
+	return rank
+}
+
+// DifficultyName maps a numeric GBFR difficulty rank to its official in-game tier label.
+func DifficultyName(rank int) string {
 	switch rank {
 	case 0:
 		return "不限"
@@ -123,9 +131,105 @@ func DifficultyFromQuestID(questID int, questRank int) string {
 		return "MANIAC"
 	case 7:
 		return "PROUD"
+	case 8:
+		return "CHAOS"
+	case 9:
+		return "CHAOS+"
+	case 10:
+		return "CHAOS++"
+	case 11:
+		return "INFINITY"
 	default:
+		if rank < 0 {
+			return "不限"
+		}
 		return fmt.Sprintf("ER · R%d", rank)
 	}
+}
+
+// DifficultyFromQuestID returns the GBFR difficulty tier label from questRank or questID.
+func DifficultyFromQuestID(questID int, questRank int) string {
+	return DifficultyName(DifficultyRank(questID, questRank))
+}
+
+// QuestIDRangeForRank returns the standard GBFR 0x40<R>000..0x40<R>FFF decimal quest ID bounds.
+func QuestIDRangeForRank(rank int) (minID int, maxID int, ok bool) {
+	if rank < 1 || rank > 15 {
+		return 0, 0, false
+	}
+	base := 0x400000 + (rank << 12)
+	return base, base | 0xFFF, true
+}
+
+// ParseDifficultyQuery parses an official in-game difficulty name, community shorthand
+// (C, C+, C++, INF, VH, EX, P级, M级), or legacy ER rank code (R8..R11 / ER R10 / ER · R11).
+// For the umbrella ER range ("ER"/"无尽"), rank is 0 with bounds 0x408000..0x40FFFF.
+func ParseDifficultyQuery(raw string) (rank int, minID int, maxID int, label string, ok bool) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return 0, 0, 0, "", false
+	}
+	norm = strings.ReplaceAll(norm, "＋", "+")
+	norm = strings.ReplaceAll(norm, "·", " ")
+	norm = strings.ReplaceAll(norm, "-", " ")
+	norm = strings.ReplaceAll(norm, "_", " ")
+	tight := strings.ReplaceAll(strings.Join(strings.Fields(norm), " "), " ", "")
+
+	switch tight {
+	case "easy":
+		rank = 1
+	case "normal":
+		rank = 2
+	case "hard":
+		rank = 3
+	case "veryhard", "vh":
+		rank = 4
+	case "extreme", "ex":
+		rank = 5
+	case "maniac", "m级":
+		rank = 6
+	case "proud", "p级":
+		rank = 7
+	case "chaos", "c":
+		rank = 8
+	case "chaos+", "c+":
+		rank = 9
+	case "chaos++", "c++":
+		rank = 10
+	case "infinity", "inf":
+		rank = 11
+	case "er", "无尽", "终末拉格纳罗斯", "chaos~infinity":
+		return 0, 0x408000, 0x40FFFF, "CHAOS~INFINITY", true
+	default:
+		rest := strings.TrimPrefix(tight, "er")
+		if strings.HasPrefix(rest, "r") && len(rest) >= 2 {
+			if n, err := strconv.Atoi(rest[1:]); err == nil && n >= 8 && n <= 15 {
+				rank = n
+			}
+		}
+	}
+	if rank <= 0 {
+		return 0, 0, 0, "", false
+	}
+	lo, hi, ok := QuestIDRangeForRank(rank)
+	if !ok {
+		return 0, 0, 0, "", false
+	}
+	return rank, lo, hi, DifficultyName(rank), true
+}
+
+// DifficultyRankFromFilter resolves a UI difficulty filter label ("全部难度", "INFINITY", "CHAOS++", etc.)
+// to its numeric rank and PlayFab number_key12 quest ID range.
+func DifficultyRankFromFilter(label string) (rank int, minID int, maxID int, ok bool) {
+	trimmed := strings.TrimSpace(label)
+	if trimmed == "" || trimmed == "全部难度" {
+		return 0, 0, 0, false
+	}
+	r, lo, hi, _, matched := ParseDifficultyQuery(trimmed)
+	if !matched || r <= 0 {
+		return 0, 0, 0, false
+	}
+	return r, lo, hi, true
 }
 
 // PlatformName maps GBFR leader_platform enum values to display labels.

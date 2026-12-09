@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -117,6 +118,46 @@ func TestParseRawLobby(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("endless_ragnarok_quest_match", func(t *testing.T) {
+		got := ParseRawLobby(rawLobby{
+			LobbyID: "test-er-quest",
+			SearchData: map[string]string{
+				"number_key9":  "1",
+				"number_key12": "4240148",
+			},
+		})
+		if !got.IsQuestMatch || got.QuestHex != "40B314" || got.QuestName != "混沌临界" || got.DifficultyLabel != "INFINITY" {
+			t.Fatalf("got (quest=%v, hex=%q, name=%q, diff=%q), want (true, %q, %q, %q)",
+				got.IsQuestMatch, got.QuestHex, got.QuestName, got.DifficultyLabel,
+				"40B314", "混沌临界", "INFINITY")
+		}
+	})
+
+	t.Run("chaos_plus_plus_and_free_lobby_rank", func(t *testing.T) {
+		got := ParseRawLobby(rawLobby{
+			LobbyID: "test-chaos-pp",
+			SearchData: map[string]string{
+				"number_key9":  "1",
+				"number_key12": "4236041",
+			},
+		})
+		if !got.IsQuestMatch || got.QuestHex != "40A309" || got.QuestName != "紫银黄昏" || got.DifficultyLabel != "CHAOS++" {
+			t.Fatalf("got (quest=%v, hex=%q, name=%q, diff=%q), want (true, 40A309, 紫银黄昏, CHAOS++)",
+				got.IsQuestMatch, got.QuestHex, got.QuestName, got.DifficultyLabel)
+		}
+
+		freeRank := ParseRawLobby(rawLobby{
+			LobbyID: "test-free-chaos-pp",
+			SearchData: map[string]string{
+				"number_key9": "0",
+				"number_key2": "10",
+			},
+		})
+		if freeRank.IsQuestMatch || freeRank.DifficultyLabel != "CHAOS++" {
+			t.Fatalf("got free lobby (quest=%v, diff=%q), want (false, CHAOS++)", freeRank.IsQuestMatch, freeRank.DifficultyLabel)
+		}
+	})
 }
 
 type fakeTicketProvider struct{}
@@ -188,6 +229,22 @@ func TestBuildFilter(t *testing.T) {
 	})
 	if gotLid != "string_key1 eq '71f9619d-c4fe.r-20260323drop'" {
 		t.Fatalf("BuildFilter(LobbyID) = %q", gotLid)
+	}
+
+	gotDiffQuest := BuildFilter(QueryOptions{
+		RoomMode:         1,
+		DifficultyFilter: "CHAOS++",
+	})
+	if want := "number_key9 eq 1 and number_key12 ge 4235264 and number_key12 le 4239359"; gotDiffQuest != want {
+		t.Fatalf("BuildFilter(DifficultyFilter=CHAOS++) = %q, want %q", gotDiffQuest, want)
+	}
+
+	gotDiffFree := BuildFilter(QueryOptions{
+		RoomMode:         2,
+		DifficultyFilter: "INFINITY",
+	})
+	if want := "number_key9 eq 0 and number_key2 eq 11"; gotDiffFree != want {
+		t.Fatalf("BuildFilter(mode=2, DifficultyFilter=INFINITY) = %q, want %q", gotDiffFree, want)
 	}
 }
 
@@ -296,5 +353,75 @@ func TestFetchLobbiesSingleCallAndRateLimit(t *testing.T) {
 	}
 	if findCalls.Load() != callsBefore {
 		t.Fatalf("expected zero HTTP calls during cooldown, got %d -> %d", callsBefore, findCalls.Load())
+	}
+}
+
+func TestLobbyPasswordVerificationAndRedaction(t *testing.T) {
+	rawSD := map[string]string{
+		"string_key2": "PWROOM1234567890",
+		"string_key3": "0721",
+		"string_key5": `{"leader_name":"SecretHost","leader_platform":1,"lobby_password":"0721"}`,
+	}
+	lb := ParseRawLobby(rawLobby{
+		LobbyID:        "pw-lobby-1",
+		MaxPlayers:     4,
+		CurrentPlayers: 1,
+		MembershipLock: "Unlocked",
+		SearchData:     rawSD,
+	})
+
+	if !lb.HasPassword {
+		t.Fatalf("expected HasPassword=true")
+	}
+	if !lb.VerifyPassword("0721") {
+		t.Fatalf("expected exact password to verify")
+	}
+	if !lb.VerifyPassword(" 0721\r\n") {
+		t.Fatalf("expected whitespace-padded password to verify")
+	}
+	for _, bad := range []string{"", "0722", "5555555555", "07210"} {
+		if lb.VerifyPassword(bad) {
+			t.Fatalf("VerifyPassword(%q) = true, want false", bad)
+		}
+	}
+
+	if strings.Contains(lb.SearchData["string_key3"], "0721") {
+		t.Fatalf("string_key3 leaked plaintext password: %q", lb.SearchData["string_key3"])
+	}
+	if strings.Contains(lb.SearchData["string_key5"], "0721") {
+		t.Fatalf("string_key5 leaked plaintext password: %q", lb.SearchData["string_key5"])
+	}
+	marshaled, err := json.Marshal(lb)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	if strings.Contains(string(marshaled), "0721") {
+		t.Fatalf("marshaled Lobby leaked plaintext password: %s", string(marshaled))
+	}
+	if rawSD["string_key3"] != "0721" {
+		t.Fatalf("ParseRawLobby mutated caller SearchData map")
+	}
+
+	tok1, ok := lb.PasswordToken()
+	if !ok {
+		t.Fatalf("expected valid PasswordToken")
+	}
+	lb.SetPassword("9999")
+	tok2, ok := lb.PasswordToken()
+	if !ok || tok1 == tok2 {
+		t.Fatalf("expected PasswordToken to change after SetPassword")
+	}
+	if !lb.VerifyPassword("9999") || lb.VerifyPassword("0721") {
+		t.Fatalf("expected updated password verification")
+	}
+
+	lb.SetPassword("5555555555")
+	if lb.HasPassword || !lb.VerifyPassword("") {
+		t.Fatalf("expected sentinel password to clear protection")
+	}
+
+	uninit := Lobby{LobbyID: "fail-closed", HasPassword: true}
+	if uninit.VerifyPassword("") || uninit.VerifyPassword("anything") {
+		t.Fatalf("expected HasPassword lobby without MAC to fail closed")
 	}
 }

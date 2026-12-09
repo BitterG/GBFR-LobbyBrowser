@@ -3,6 +3,9 @@ package playfab
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +17,24 @@ import (
 
 	"gbfr-lobby-browser/internal/gamedata"
 )
+
+var passwordHMACKey [32]byte
+
+func init() {
+	if _, err := rand.Read(passwordHMACKey[:]); err != nil {
+		panic("playfab: crypto/rand unavailable: " + err.Error())
+	}
+}
+
+func computePasswordMAC(lobbyID, pw string) [32]byte {
+	mac := hmac.New(sha256.New, passwordHMACKey[:])
+	mac.Write([]byte(lobbyID))
+	mac.Write([]byte{0})
+	mac.Write([]byte(pw))
+	var out [32]byte
+	copy(out[:], mac.Sum(nil))
+	return out
+}
 
 // TicketProvider provides a Steam AuthSessionTicket in uppercase hex.
 type TicketProvider interface {
@@ -31,7 +52,6 @@ type Lobby struct {
 	MembershipLock   string
 	IsLocked         bool
 	HasPassword      bool
-	Password         string
 	IsQuestMatch     bool
 	Crossplay        bool
 	InProgress       bool
@@ -59,6 +79,49 @@ type Lobby struct {
 	Grade          int
 	JoinLimitGrade int
 	CharaID        int64
+
+	passwordMAC    [32]byte
+	hasPasswordMAC bool
+}
+
+// SetPassword configures the lobby's password verification MAC without retaining plaintext.
+func (l *Lobby) SetPassword(pw string) {
+	if pw == "" || pw == "5555555555" {
+		l.HasPassword = false
+		l.hasPasswordMAC = false
+		l.passwordMAC = [32]byte{}
+		return
+	}
+	l.HasPassword = true
+	l.hasPasswordMAC = true
+	l.passwordMAC = computePasswordMAC(l.LobbyID, pw)
+}
+
+// VerifyPassword reports whether input matches the lobby's password.
+// Password-protected lobbies without a valid MAC fail closed.
+func (l Lobby) VerifyPassword(input string) bool {
+	if !l.HasPassword {
+		return true
+	}
+	if !l.hasPasswordMAC || input == "" || input == "5555555555" {
+		return false
+	}
+	got := computePasswordMAC(l.LobbyID, input)
+	if hmac.Equal(l.passwordMAC[:], got[:]) {
+		return true
+	}
+	if trimmed := strings.TrimSpace(input); trimmed != "" && trimmed != input && trimmed != "5555555555" {
+		gotTrim := computePasswordMAC(l.LobbyID, trimmed)
+		if hmac.Equal(l.passwordMAC[:], gotTrim[:]) {
+			return true
+		}
+	}
+	return false
+}
+
+// PasswordToken returns an opaque per-process token bound to the lobby's current password.
+func (l Lobby) PasswordToken() ([32]byte, bool) {
+	return l.passwordMAC, l.HasPassword && l.hasPasswordMAC
 }
 
 // SearchResult holds a deduplicated batch of live lobbies and server total count.
@@ -100,11 +163,12 @@ func BuildOrderBy(s ServerSort) string {
 // so each API call fetches the most relevant rooms without triggering HTTP 429.
 type QueryOptions struct {
 	RoomMode       int        // 0=all, 1=quest match (number_key9 eq 1), 2=free lobby (number_key9 eq 0)
-	OnlyUnlocked   bool       // lobby/membershipLock eq 'Unlocked' and number_key22 eq 0
-	OnlyNoPassword bool       // string_key3 eq '5555555555'
-	HideFull       bool       // lobby/memberCountRemaining gt 0
-	RegionFilter   string     // "", "全部地区", "全区/不限", "日本", "亚洲", "北美", "欧洲", "其他"
-	SortMode       ServerSort // PlayFab OrderBy clause (default SortNewest = "")
+	OnlyUnlocked     bool       // lobby/membershipLock eq 'Unlocked' and number_key22 eq 0
+	OnlyNoPassword   bool       // string_key3 eq '5555555555'
+	HideFull         bool       // lobby/memberCountRemaining gt 0
+	RegionFilter     string     // "", "全部地区", "全区/不限", "日本", "亚洲", "北美", "欧洲", "其他"
+	DifficultyFilter string     // "", "全部难度", "INFINITY", "CHAOS++", "CHAOS+", "CHAOS", "PROUD", ...
+	SortMode         ServerSort // PlayFab OrderBy clause (default SortNewest = "")
 
 	// True server-side search constraints (optional; zero values = unset)
 	SessionID  string // exact 16-char session code -> string_key2 eq '<UPPER>'
@@ -187,12 +251,18 @@ func BuildFilter(opts QueryOptions) string {
 	}
 	if opts.QuestID > 0 {
 		parts = append(parts, fmt.Sprintf("number_key12 eq %d", opts.QuestID))
-	} else {
+	} else if opts.QuestIDMin > 0 || opts.QuestIDMax > 0 {
 		if opts.QuestIDMin > 0 {
 			parts = append(parts, fmt.Sprintf("number_key12 ge %d", opts.QuestIDMin))
 		}
 		if opts.QuestIDMax > 0 {
 			parts = append(parts, fmt.Sprintf("number_key12 le %d", opts.QuestIDMax))
+		}
+	} else if rank, minID, maxID, ok := gamedata.DifficultyRankFromFilter(opts.DifficultyFilter); ok {
+		if opts.RoomMode == 2 {
+			parts = append(parts, fmt.Sprintf("number_key2 eq %d", rank))
+		} else {
+			parts = append(parts, fmt.Sprintf("number_key12 ge %d", minID), fmt.Sprintf("number_key12 le %d", maxID))
 		}
 	}
 	if opts.Purpose > 0 {
@@ -572,7 +642,11 @@ func ParseRawLobby(raw rawLobby) Lobby {
 		diffLabel = gamedata.DifficultyFromQuestID(questID, questRank)
 	} else {
 		questName = gamedata.PurposeName(meta.Purpose) + " · " + gamedata.PlayStyleName(meta.PlayStyle)
-		diffLabel = "自由大厅"
+		if questRank > 0 {
+			diffLabel = gamedata.DifficultyFromQuestID(0, questRank)
+		} else {
+			diffLabel = "自由大厅"
+		}
 	}
 
 	leaderName := leader.LeaderName
@@ -588,17 +662,40 @@ func ParseRawLobby(raw rawLobby) Lobby {
 		leaderPlatform = *leader.LeaderPlatform
 	}
 
-	return Lobby{
+	cleanSD := sd
+	if hasPw && sd != nil {
+		cleanSD = make(map[string]string, len(sd))
+		for k, v := range sd {
+			cleanSD[k] = v
+		}
+		if _, ok := cleanSD["string_key3"]; ok {
+			cleanSD["string_key3"] = "[REDACTED]"
+		}
+		if s5 := cleanSD["string_key5"]; s5 != "" {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(s5), &m); err != nil || m == nil {
+				cleanSD["string_key5"] = "[REDACTED]"
+			} else if _, exists := m["lobby_password"]; exists {
+				m["lobby_password"] = "[REDACTED]"
+				if b, err := json.Marshal(m); err == nil {
+					cleanSD["string_key5"] = string(b)
+				} else {
+					cleanSD["string_key5"] = "[REDACTED]"
+				}
+			}
+		}
+	}
+
+	lb := Lobby{
 		LobbyID:          raw.LobbyID,
 		SessionID:        sd["string_key2"],
 		ConnectionString: raw.ConnectionString,
-		SearchData:       sd,
+		SearchData:       cleanSD,
 		CurrentPlayers:   raw.CurrentPlayers,
 		MaxPlayers:       raw.MaxPlayers,
 		MembershipLock:   raw.MembershipLock,
 		IsLocked:         isLocked,
 		HasPassword:      hasPw,
-		Password:         pw,
 		IsQuestMatch:     isQuestMatch,
 		Crossplay:        atoiDefault(sd["number_key1"], 0) == 1,
 		InProgress:       inProgress,
@@ -624,6 +721,10 @@ func ParseRawLobby(raw rawLobby) Lobby {
 		JoinLimitGrade:   meta.JoinLimitGrade,
 		CharaID:          meta.CharaID,
 	}
+	if hasPw {
+		lb.SetPassword(pw)
+	}
+	return lb
 }
 
 func (c *Client) findOne(ctx context.Context, token, filter, orderBy string) (*findLobbiesResp, error) {

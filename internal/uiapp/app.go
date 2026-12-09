@@ -104,12 +104,28 @@ type AppOptions struct {
 	Settings     config.Settings
 	SaveSettings func(config.Settings) error
 	RunOnMain    func(func())
+	Now          func() time.Time
 }
 
 // DefaultPageSize is the number of lobby rows shown per UI page.
 const DefaultPageSize = 20
 
 const filterSyncDebounce = 450 * time.Millisecond
+
+var difficultyOptions = []string{
+	"全部难度",
+	"INFINITY",
+	"CHAOS++",
+	"CHAOS+",
+	"CHAOS",
+	"PROUD",
+	"MANIAC",
+	"EXTREME",
+	"VERY HARD",
+	"HARD",
+	"NORMAL",
+	"EASY",
+}
 
 var regionOptions = []string{
 	"全部地区",
@@ -154,8 +170,20 @@ type AppState struct {
 	settings     config.Settings
 	saveSettings func(config.Settings) error
 	runOnMain    func(func())
+	nowFn        func() time.Time
 
 	settingsOpen bool
+
+	verifiedPasswords map[string][32]byte // LobbyID -> PasswordToken
+
+	pwModalOpen   bool
+	pwModalLobby  playfab.Lobby
+	pwModalAction passwordModalAction
+	pwInput       string
+	pwShowPlain   bool
+	pwErrText     string
+	pwFailCount   int
+	pwLockUntil   time.Time
 
 	overlayWin       overlayWindowHandle
 	overlayFactory   func() overlayWindowHandle
@@ -191,10 +219,11 @@ type AppState struct {
 	roomMode        int // 0=全部, 1=任务匹配, 2=自由大厅
 	platSteam       bool
 	platPS5         bool
-	platPS4         bool
-	platSwitch      bool
-	regionFilter    string
-	serverSortLabel string
+	platPS4          bool
+	platSwitch       bool
+	difficultyFilter string
+	regionFilter     string
+	serverSortLabel  string
 	onlyUnlocked    bool
 	onlyNoPassword  bool
 	hideFull        bool
@@ -234,6 +263,10 @@ func NewAppState(opts AppOptions) *AppState {
 	if runOnMain == nil {
 		runOnMain = mygo.RunOnMain
 	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	a := &AppState{
 		fetcher:         opts.Fetcher,
 		bridge:          opts.Bridge,
@@ -246,16 +279,18 @@ func NewAppState(opts AppOptions) *AppState {
 		settings:        settings,
 		saveSettings:    saveFn,
 		runOnMain:       runOnMain,
+		nowFn:           nowFn,
 		titleID:         titleID,
 		pageSize:        DefaultPageSize,
 		currentPage:     1,
 		roomMode:        0, // 默认显示全部房间（含任务匹配）
 		platSteam:       true,
 		platPS5:         true,
-		platPS4:         true,
-		platSwitch:      true,
-		regionFilter:    "全部地区",
-		serverSortLabel: "最新房间",
+		platPS4:          true,
+		platSwitch:       true,
+		difficultyFilter: "全部难度",
+		regionFilter:     "全部地区",
+		serverSortLabel:  "最新房间",
 		onlyUnlocked:    true,
 		onlyNoPassword:  true,
 		hideFull:        true,
@@ -355,6 +390,7 @@ func (a *AppState) fontScale() float32 {
 // SetLobbies replaces the current lobby snapshot (for tests or initial data) and applies filters.
 func (a *AppState) SetLobbies(lobbies []playfab.Lobby, totalMatched int) {
 	a.allLobbies = append([]playfab.Lobby(nil), lobbies...)
+	a.pruneVerifiedPasswords()
 	a.totalMatched = totalMatched
 	a.lastUpdated = time.Now()
 	a.currentPage = 1
@@ -453,12 +489,13 @@ func (a *AppState) serverSortMode() playfab.ServerSort {
 
 func (a *AppState) baseQueryOptions() playfab.QueryOptions {
 	opts := playfab.QueryOptions{
-		RoomMode:       a.roomMode,
-		OnlyUnlocked:   a.onlyUnlocked,
-		OnlyNoPassword: a.onlyNoPassword,
-		HideFull:       a.hideFull,
-		RegionFilter:   a.regionFilter,
-		SortMode:       a.serverSortMode(),
+		RoomMode:         a.roomMode,
+		OnlyUnlocked:     a.onlyUnlocked,
+		OnlyNoPassword:   a.onlyNoPassword,
+		HideFull:         a.hideFull,
+		RegionFilter:     a.regionFilter,
+		DifficultyFilter: a.difficultyFilter,
+		SortMode:         a.serverSortMode(),
 	}
 	a.appliedSearch.ApplyToQuery(&opts)
 	return opts
@@ -537,8 +574,9 @@ func (a *AppState) nextBatchCandidates(base playfab.QueryOptions) []playfab.Quer
 		cands = append(cands, c)
 	}
 
-	// 3. Minority room-type split when querying all rooms without quest/purpose/style filter
-	if base.RoomMode == 0 && base.QuestID == 0 && base.QuestIDMin == 0 && base.QuestIDMax == 0 && base.Purpose == 0 && base.PlayStyle == 0 {
+	// 3. Minority room-type split when querying all rooms without quest/difficulty/purpose/style filter
+	_, _, _, hasDiffFilter := gamedata.DifficultyRankFromFilter(base.DifficultyFilter)
+	if base.RoomMode == 0 && !hasDiffFilter && base.QuestID == 0 && base.QuestIDMin == 0 && base.QuestIDMax == 0 && base.Purpose == 0 && base.PlayStyle == 0 {
 		questCnt, freeCnt := 0, 0
 		for _, lb := range a.allLobbies {
 			if lb.IsQuestMatch {
@@ -864,6 +902,7 @@ func (a *AppState) Refresh() {
 			a.errText = ""
 			a.cooldownUntil = time.Time{}
 			a.allLobbies = res.Lobbies
+			a.pruneVerifiedPasswords()
 			a.totalMatched = res.TotalMatched
 			a.lastUpdated = res.FetchedAt
 			a.lastBatchStats = computeBatchBounds(res.Lobbies)
@@ -1023,6 +1062,10 @@ func (a *AppState) ApplyFilters() {
 		if !a.regionAllowed(lb.RegionLabel) {
 			continue
 		}
+		questSearchOverridesDiff := serverSearchActive && (a.appliedSearch.QuestID > 0 || a.appliedSearch.QuestIDMin > 0 || a.appliedSearch.QuestIDMax > 0)
+		if !questSearchOverridesDiff && !a.difficultyAllowed(lb) {
+			continue
+		}
 		if q != "" {
 			if serverSearchActive {
 				if !a.appliedSearch.MatchesLobby(lb) {
@@ -1083,6 +1126,21 @@ func (a *AppState) regionAllowed(label string) bool {
 	}
 }
 
+func (a *AppState) difficultyAllowed(lb playfab.Lobby) bool {
+	trimmed := strings.TrimSpace(a.difficultyFilter)
+	if trimmed == "" || trimmed == "全部难度" {
+		return true
+	}
+	rank, _, _, ok := gamedata.DifficultyRankFromFilter(trimmed)
+	if !ok {
+		return strings.EqualFold(lb.DifficultyLabel, trimmed)
+	}
+	if lbRank := gamedata.DifficultyRank(lb.QuestID, lb.QuestRank); lbRank > 0 {
+		return lbRank == rank
+	}
+	return strings.EqualFold(lb.DifficultyLabel, gamedata.DifficultyName(rank))
+}
+
 func matchesQuery(lb playfab.Lobby, q string) bool {
 	questIDStr := ""
 	if lb.QuestID > 0 {
@@ -1092,20 +1150,44 @@ func matchesQuery(lb playfab.Lobby, q string) bool {
 	if lb.QuestHex != "" {
 		questHexPrefixed = "#" + lb.QuestHex
 	}
+
+	rank, lo, hi, _, isDiff := gamedata.ParseDifficultyQuery(q)
+	if isDiff {
+		if rank > 0 {
+			if lbRank := gamedata.DifficultyRank(lb.QuestID, lb.QuestRank); lbRank > 0 {
+				if lbRank == rank {
+					return true
+				}
+			} else if strings.EqualFold(lb.DifficultyLabel, gamedata.DifficultyName(rank)) {
+				return true
+			}
+		} else {
+			if (lb.QuestID >= lo && lb.QuestID <= hi) || gamedata.DifficultyRank(lb.QuestID, lb.QuestRank) >= 8 {
+				return true
+			}
+		}
+	}
+
 	fields := []string{
 		lb.QuestName,
 		lb.QuestHex,
 		questHexPrefixed,
 		questIDStr,
-		lb.DifficultyLabel,
 		lb.LeaderName,
 		lb.LeaderUserName,
-		lb.SessionID,
-		lb.LobbyID,
 		lb.PlatformLabel,
 		lb.RegionLabel,
 		lb.PurposeLabel,
 		lb.PlayStyleLabel,
+	}
+	if !lb.HasPassword {
+		fields = append(fields, lb.SessionID, lb.LobbyID)
+	} else if (lb.SessionID != "" && strings.EqualFold(lb.SessionID, q)) ||
+		(lb.LobbyID != "" && strings.EqualFold(lb.LobbyID, q)) {
+		return true
+	}
+	if !isDiff {
+		fields = append(fields, lb.DifficultyLabel)
 	}
 	for _, f := range fields {
 		if f != "" && strings.Contains(strings.ToLower(f), q) {
@@ -1132,8 +1214,10 @@ func (a *AppState) sortLobbies(list []playfab.Lobby) {
 		case "power":
 			if x.Power != y.Power {
 				cmp = intCmp(x.Power, y.Power)
-			} else {
+			} else if x.Level != y.Level {
 				cmp = intCmp(x.Level, y.Level)
+			} else {
+				cmp = intCmp(gamedata.DifficultyRank(x.QuestID, x.QuestRank), gamedata.DifficultyRank(y.QuestID, y.QuestRank))
 			}
 		case "players":
 			cmp = intCmp(x.CurrentPlayers, y.CurrentPlayers)
@@ -1195,10 +1279,10 @@ func (a *AppState) View(c *ui.Context) {
 		a.pendingToast = ""
 	}
 
-	if c.Shortcut(0, ui.KeyF5) {
+	if !a.pwModalOpen && !a.settingsOpen && c.Shortcut(0, ui.KeyF5) {
 		a.Refresh()
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyC) {
+	if !a.pwModalOpen && !a.settingsOpen && c.Shortcut(ui.Cmd, ui.KeyC) {
 		if lb, ok := a.selectedLobby(); ok {
 			a.copySession(c, lb)
 		}
@@ -1224,6 +1308,7 @@ func (a *AppState) View(c *ui.Context) {
 	})
 
 	a.renderSettingsModal(c)
+	a.renderPasswordModal(c)
 }
 
 func (a *AppState) renderHeader(c *ui.Context) {
@@ -1240,9 +1325,9 @@ func (a *AppState) renderHeader(c *ui.Context) {
 		ui.Spacer(c)
 
 		sf := ui.SearchField(c, &a.searchQuery).
-			Placeholder("搜任务 / #HEX / 会话ID / 房主…").
+			Placeholder("搜任务 / 难度(C++/INF) / #HEX / 会话ID…").
 			Label("搜索房间").
-			Width(210 * a.fontScale())
+			Width(228 * a.fontScale())
 		if sf.Changed() {
 			a.onSearchQueryEdited()
 		}
@@ -1339,6 +1424,13 @@ func (a *AppState) renderFilters(c *ui.Context) {
 			if ui.Checkbox(c, &a.platSwitch, "Switch 2").Changed() {
 				a.currentPage = 1
 				a.ApplyFilters()
+			}
+		})
+
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "难度:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
+			if ui.Select(c, &a.difficultyFilter, difficultyOptions).Label("难度筛选").Width(116 * a.fontScale()).Changed() {
+				a.onServerFilterChanged()
 			}
 		})
 
@@ -1458,7 +1550,7 @@ func (a *AppState) renderTable(c *ui.Context) {
 	cols := []ui.TableColumn{
 		{Title: "类型", ID: "type", Width: 84 * scale, Sortable: true},
 		{Title: "任务 / 房态", ID: "quest", MinWidth: 210 * scale, Sortable: true},
-		{Title: "难度 / 战力", ID: "power", Width: 146 * scale, Sortable: true},
+		{Title: "难度 / 战力", ID: "power", Width: 154 * scale, Sortable: true},
 		{Title: "人数", ID: "players", Width: 64 * scale, Align: ui.Center, Sortable: true},
 		{Title: "状态", ID: "status", Width: 96 * scale, Sortable: true},
 		{Title: "平台", ID: "platform", Width: 88 * scale, Sortable: true},
@@ -1506,6 +1598,8 @@ func (a *AppState) renderTable(c *ui.Context) {
 			switch {
 			case lb.IsLocked || lb.InProgress:
 				pillScaled(c, "锁定/进行中", ColLockBg, ColLockText, a.fontSize(-2))
+			case lb.HasPassword && a.isLobbyPasswordVerified(lb):
+				pillScaled(c, "已验密码", ColOpenBg, ColOpenText, a.fontSize(-2))
 			case lb.HasPassword:
 				pillScaled(c, "需密码", ColPassBg, ColPassText, a.fontSize(-2))
 			default:
@@ -1517,7 +1611,11 @@ func (a *AppState) renderTable(c *ui.Context) {
 		case 6:
 			ui.Text(c, lb.LeaderName).SingleLine().TextColor(ColIvory)
 		case 7:
-			ui.Text(c, lb.SessionID).SingleLine().FontSize(a.fontSize(-1)).TextColor(ColGoldSoft)
+			if lb.HasPassword && !a.isLobbyPasswordVerified(lb) {
+				ui.Text(c, "需验证密码").SingleLine().FontSize(a.fontSize(-1)).TextColor(ColSilver)
+			} else {
+				ui.Text(c, lb.SessionID).SingleLine().FontSize(a.fontSize(-1)).TextColor(ColGoldSoft)
+			}
 		case 8:
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				if ui.PrimaryButton(c.Key("join-"+lb.LobbyID), "加入").Clicked() {
@@ -1549,7 +1647,11 @@ func (a *AppState) renderFooter(c *ui.Context) {
 					if lb.QuestHex != "" {
 						ui.Text(c, "#"+lb.QuestHex).FontSize(a.fontSize(-1)).TextColor(ColSilver)
 					}
-					ui.Textf(c, "· 会话ID: %s", lb.SessionID).FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine()
+					sidDisplay := lb.SessionID
+					if lb.HasPassword && !a.isLobbyPasswordVerified(lb) {
+						sidDisplay = "需验证密码"
+					}
+					ui.Textf(c, "· 会话ID: %s", sidDisplay).FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine()
 				})
 				ui.Textf(c, "房主: %s (%s) · 地区: %s · 人数: %d/%d · 等级/战力: Lv.%d / %d",
 					lb.LeaderName, lb.PlatformLabel, lb.RegionLabel,
@@ -1588,6 +1690,10 @@ func (a *AppState) renderFooter(c *ui.Context) {
 }
 
 func (a *AppState) copySession(c *ui.Context, lb playfab.Lobby) {
+	if lb.HasPassword && !a.isLobbyPasswordVerified(lb) {
+		a.openPasswordModal(lb, passwordActionCopy)
+		return
+	}
 	if lb.SessionID == "" {
 		c.Toast("该房间没有可用的会话 ID")
 		return
@@ -1599,6 +1705,10 @@ func (a *AppState) copySession(c *ui.Context, lb playfab.Lobby) {
 }
 
 func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
+	if lb.HasPassword && !a.isLobbyPasswordVerified(lb) {
+		a.openPasswordModal(lb, passwordActionJoin)
+		return
+	}
 	if lb.IsQuestMatch {
 		if strings.TrimSpace(lb.LobbyID) == "" || strings.TrimSpace(lb.ConnectionString) == "" {
 			c.Toast("该任务房间缺少加入凭据 (lobby_id / connection_string)")
@@ -1790,12 +1900,24 @@ func platformColors(p int) (ui.Color, ui.Color) {
 
 func rankColors(label string) (ui.Color, ui.Color) {
 	switch {
-	case label == "PROUD" || strings.HasPrefix(label, "ER"):
+	case label == "INFINITY":
+		return ColRankInfinityBg, ColRankInfinityText
+	case strings.HasPrefix(label, "CHAOS") || strings.HasPrefix(label, "ER"):
+		return ColRankChaosBg, ColRankChaosText
+	case label == "PROUD":
 		return ColRankProudBg, ColRankProudText
 	case label == "MANIAC":
 		return ColRankManiacBg, ColRankManiacTxt
-	case label == "EXTREME" || label == "VERY HARD":
-		return ColRankHighBg, ColRankHighText
+	case label == "EXTREME":
+		return ColRankExtremeBg, ColRankExtremeText
+	case label == "VERY HARD":
+		return ColRankVeryHardBg, ColRankVeryHardText
+	case label == "HARD":
+		return ColRankHardBg, ColRankHardText
+	case label == "NORMAL":
+		return ColRankNormalBg, ColRankNormalText
+	case label == "EASY":
+		return ColRankEasyBg, ColRankEasyText
 	default:
 		return ColRankNormBg, ColRankNormText
 	}

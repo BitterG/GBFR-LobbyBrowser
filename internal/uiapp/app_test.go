@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gbfr-lobby-browser/internal/config"
+	"gbfr-lobby-browser/internal/gamedata"
 	"gbfr-lobby-browser/internal/gamejoin"
 	"gbfr-lobby-browser/internal/playfab"
 )
@@ -167,7 +168,7 @@ func sampleLobbies() []playfab.Lobby {
 			QuestID:         4240148,
 			QuestHex:        "40B314",
 			QuestName:       "任务 #40B314",
-			DifficultyLabel: "ER · R11",
+			DifficultyLabel: "INFINITY",
 			Level:           110,
 			Power:           45000,
 			Region:          0,
@@ -1420,8 +1421,23 @@ func TestTrueServerSearchAndFilterCoalescing(t *testing.T) {
 	if sp := ResolveSearchSpec("PROUD"); !sp.ServerMatch || sp.QuestIDMin != 0x407000 || sp.QuestIDMax != 0x407FFF {
 		t.Fatalf("ResolveSearchSpec(PROUD) = %+v", sp)
 	}
-	if sp := ResolveSearchSpec("ER · R11"); !sp.ServerMatch || sp.QuestIDMin != 0x40B000 || sp.QuestIDMax != 0x40BFFF {
-		t.Fatalf("ResolveSearchSpec(ER R11) = %+v", sp)
+	if sp := ResolveSearchSpec("ER · R11"); !sp.ServerMatch || sp.QuestIDMin != 0x40B000 || sp.QuestIDMax != 0x40BFFF || sp.Summary != "难度 INFINITY" {
+		t.Fatalf("ResolveSearchSpec(ER · R11) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("INFINITY"); !sp.ServerMatch || sp.QuestIDMin != 0x40B000 || sp.QuestIDMax != 0x40BFFF || sp.Summary != "难度 INFINITY" {
+		t.Fatalf("ResolveSearchSpec(INFINITY) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("CHAOS++"); !sp.ServerMatch || sp.QuestIDMin != 0x40A000 || sp.QuestIDMax != 0x40AFFF || sp.Summary != "难度 CHAOS++" {
+		t.Fatalf("ResolveSearchSpec(CHAOS++) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("C++"); !sp.ServerMatch || sp.QuestIDMin != 0x40A000 || sp.QuestIDMax != 0x40AFFF || sp.Summary != "难度 CHAOS++" {
+		t.Fatalf("ResolveSearchSpec(C++) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("C+"); !sp.ServerMatch || sp.QuestIDMin != 0x409000 || sp.QuestIDMax != 0x409FFF || sp.Summary != "难度 CHAOS+" {
+		t.Fatalf("ResolveSearchSpec(C+) = %+v", sp)
+	}
+	if sp := ResolveSearchSpec("C"); !sp.ServerMatch || sp.QuestIDMin != 0x408000 || sp.QuestIDMax != 0x408FFF || sp.Summary != "难度 CHAOS" {
+		t.Fatalf("ResolveSearchSpec(C) = %+v", sp)
 	}
 	if sp := ResolveSearchSpec("效率速刷"); !sp.ServerMatch || sp.PlayStyle != 3 {
 		t.Fatalf("ResolveSearchSpec(效率速刷) = %+v", sp)
@@ -1594,5 +1610,351 @@ func TestTrueServerSearchAndFilterCoalescing(t *testing.T) {
 	time.Sleep(600 * time.Millisecond)
 	if len(fetcher.snapshotCalls()) != 5 {
 		t.Fatalf("expected 0 requests during active cooldown, got %d", len(fetcher.snapshotCalls()))
+	}
+}
+
+func TestDifficultyFilterLocalPrecisionAndColors(t *testing.T) {
+	lbChaos := playfab.Lobby{LobbyID: "c0", IsQuestMatch: true, QuestID: 0x408301, QuestHex: "408301", QuestName: "极星双辉", DifficultyLabel: "CHAOS", LeaderName: "Gran", LeaderPlatform: 1, RegionLabel: "日本", CurrentPlayers: 1, MaxPlayers: 4}
+	lbChaosP := playfab.Lobby{LobbyID: "c1", IsQuestMatch: true, QuestID: 0x409317, QuestHex: "409317", QuestName: "蕴藏的可能性<生机>", DifficultyLabel: "CHAOS+", LeaderName: "Djeeta", LeaderPlatform: 1, RegionLabel: "日本", CurrentPlayers: 1, MaxPlayers: 4}
+	lbChaosPP := playfab.Lobby{LobbyID: "c2", IsQuestMatch: true, QuestID: 0x40A309, QuestHex: "40A309", QuestName: "紫银黄昏", DifficultyLabel: "CHAOS++", LeaderName: "Narmaya", LeaderPlatform: 1, RegionLabel: "日本", CurrentPlayers: 1, MaxPlayers: 4}
+	lbInf := playfab.Lobby{LobbyID: "inf", IsQuestMatch: true, QuestID: 0x40B314, QuestHex: "40B314", QuestName: "混沌临界", DifficultyLabel: "INFINITY", LeaderName: "Lancelot", LeaderPlatform: 1, RegionLabel: "日本", CurrentPlayers: 1, MaxPlayers: 4}
+	lbHard := playfab.Lobby{LobbyID: "hd", IsQuestMatch: true, QuestID: 0x403301, QuestHex: "403301", QuestName: "硬核试炼", DifficultyLabel: "HARD", LeaderName: "Vane", LeaderPlatform: 1, RegionLabel: "日本", CurrentPlayers: 1, MaxPlayers: 4}
+	lbVHard := playfab.Lobby{LobbyID: "vh", IsQuestMatch: true, QuestID: 0x404309, QuestHex: "404309", QuestName: "极难试炼", DifficultyLabel: "VERY HARD", LeaderName: "Percival", LeaderPlatform: 1, RegionLabel: "日本", CurrentPlayers: 1, MaxPlayers: 4}
+	lbProud := playfab.Lobby{LobbyID: "pr", IsQuestMatch: true, QuestID: 0x407320, QuestHex: "407320", QuestName: "终焉幻影", DifficultyLabel: "PROUD", LeaderName: "Zeta", LeaderPlatform: 1, RegionLabel: "日本", CurrentPlayers: 1, MaxPlayers: 4}
+
+	// Precision matching: CHAOS+ / C+ must not match CHAOS++; HARD must not match VERY HARD.
+	if !matchesQuery(lbChaosP, "chaos+") || matchesQuery(lbChaosPP, "chaos+") || matchesQuery(lbChaos, "chaos+") {
+		t.Fatalf("chaos+ should match only CHAOS+")
+	}
+	if !matchesQuery(lbChaosP, "c+") || matchesQuery(lbChaosPP, "c+") {
+		t.Fatalf("c+ should match only CHAOS+")
+	}
+	if !matchesQuery(lbChaosPP, "c++") || matchesQuery(lbChaosP, "c++") {
+		t.Fatalf("c++ should match only CHAOS++")
+	}
+	if !matchesQuery(lbInf, "inf") || matchesQuery(lbChaosPP, "inf") {
+		t.Fatalf("inf should match only INFINITY")
+	}
+	if !matchesQuery(lbHard, "hard") || matchesQuery(lbVHard, "hard") {
+		t.Fatalf("hard should match HARD and not VERY HARD")
+	}
+
+	var uiMu sync.Mutex
+	mainDone := make(chan struct{}, 8)
+	fetcher := &mockLobbyFetcher{
+		handler: func(opts playfab.QueryOptions, _ int) (*playfab.SearchResult, error) {
+			if opts.QuestID == 0x407320 {
+				return &playfab.SearchResult{Lobbies: []playfab.Lobby{lbProud}, RawCount: 1, TotalMatched: 1, FetchedAt: time.Now()}, nil
+			}
+			return &playfab.SearchResult{Lobbies: []playfab.Lobby{lbChaos, lbChaosP, lbChaosPP, lbInf}, RawCount: 4, TotalMatched: 4, FetchedAt: time.Now()}, nil
+		},
+	}
+	app := NewAppState(AppOptions{
+		Fetcher:      fetcher,
+		SaveSettings: func(config.Settings) error { return nil },
+		RunOnMain: func(fn func()) {
+			uiMu.Lock()
+			fn()
+			uiMu.Unlock()
+			select {
+			case mainDone <- struct{}{}:
+			default:
+			}
+		},
+	})
+	defer app.Shutdown()
+
+	uiMu.Lock()
+	app.difficultyFilter = "CHAOS++"
+	app.Refresh()
+	uiMu.Unlock()
+	<-mainDone
+
+	uiMu.Lock()
+	calls := fetcher.snapshotCalls()
+	if len(calls) != 1 || calls[0].DifficultyFilter != "CHAOS++" {
+		t.Fatalf("expected Refresh with DifficultyFilter=CHAOS++, got %+v", calls)
+	}
+	if len(app.viewLobbies) != 1 || app.viewLobbies[0].LobbyID != "c2" {
+		t.Fatalf("expected only CHAOS++ lobby in view, got %+v", app.viewLobbies)
+	}
+	// Explicit quest search overrides difficulty dropdown locally and on server.
+	app.SearchByQuest(gamedata.QuestInfo{ID: 0x407320, Hex: "407320", Name: "终焉幻影"})
+	uiMu.Unlock()
+	<-mainDone
+
+	uiMu.Lock()
+	if len(app.viewLobbies) != 1 || app.viewLobbies[0].LobbyID != "pr" {
+		t.Fatalf("expected explicit quest search to override difficulty filter, got %+v", app.viewLobbies)
+	}
+	uiMu.Unlock()
+
+	// Distinct colors per official tier.
+	tiers := []string{"INFINITY", "CHAOS++", "PROUD", "MANIAC", "EXTREME", "VERY HARD", "HARD", "NORMAL", "EASY"}
+	seenFg := make(map[ui.Color]string, len(tiers))
+	for _, tier := range tiers {
+		_, fg := rankColors(tier)
+		if prev, dup := seenFg[fg]; dup {
+			t.Fatalf("rankColors(%q) collides with %q (%v)", tier, prev, fg)
+		}
+		seenFg[fg] = tier
+	}
+}
+
+func TestPasswordProtectedLobbyVerificationAndAntiBruteforce(t *testing.T) {
+	now := time.Date(2026, 12, 9, 23, 30, 0, 0, time.UTC)
+	bridge := &mockBridge{
+		ready:        true,
+		joined:       make(chan string, 4),
+		joinedTarget: make(chan JoinTarget, 4),
+	}
+	var copied string
+	app := NewAppState(AppOptions{
+		Bridge:       bridge,
+		CopyFn:       func(s string) { copied = s },
+		SaveSettings: func(config.Settings) error { return nil },
+		Now:          func() time.Time { return now },
+	})
+	defer app.Shutdown()
+
+	pwFree := playfab.Lobby{
+		LobbyID:          "pw-free-1",
+		SessionID:        "SECRET1234567890",
+		ConnectionString: "conn-pw-free-1",
+		CurrentPlayers:   2,
+		MaxPlayers:       4,
+		MembershipLock:   "Unlocked",
+		QuestName:        "私密自由大厅",
+		DifficultyLabel:  "PROUD",
+		RegionLabel:      "日本",
+		LeaderName:       "StreamHost",
+		LeaderPlatform:   1,
+		PlatformLabel:    "Steam",
+	}
+	pwFree.SetPassword("2468")
+
+	pwQuest := playfab.Lobby{
+		LobbyID:          "pw-quest-1",
+		SessionID:        "QUESTPW987654321",
+		ConnectionString: "conn-pw-quest-1",
+		CurrentPlayers:   1,
+		MaxPlayers:       4,
+		MembershipLock:   "Unlocked",
+		IsQuestMatch:     true,
+		QuestID:          4223776,
+		QuestHex:         "407320",
+		QuestName:        "私密任务房间",
+		DifficultyLabel:  "PROUD",
+		RegionLabel:      "日本",
+		LeaderName:       "QuestHost",
+		LeaderPlatform:   1,
+		PlatformLabel:    "Steam",
+	}
+	pwQuest.SetPassword("2468")
+
+	app.SetLobbies([]playfab.Lobby{pwFree}, 1)
+	tester := ui.NewTester(app.View, 1260, 760)
+	tester.Frame()
+
+	// Uncheck "仅无密码" to reveal the password-protected lobby.
+	if err := tester.Click("仅无密码"); err != nil {
+		t.Fatalf("click 仅无密码 failed: %v", err)
+	}
+	tester.Frame()
+
+	if tester.HasText(pwFree.SessionID) {
+		t.Fatalf("unverified passworded room must not display raw SessionID in table")
+	}
+	if !tester.HasText("需验证密码") || !tester.HasText("需密码") {
+		t.Fatalf("expected 需密码 / 需验证密码 indicators for passworded room")
+	}
+
+	// Footer must also mask raw SessionID when row is selected.
+	app.selectedIdx = 0
+	tester.Frame()
+	if tester.HasText(pwFree.SessionID) {
+		t.Fatalf("unverified passworded room must not display raw SessionID in footer")
+	}
+
+	// Partial SessionID local search must not act as an extraction oracle; full ID and leader name still work.
+	if matchesQuery(pwFree, strings.ToLower(pwFree.SessionID[:6])) {
+		t.Fatalf("partial SessionID must not match password-protected lobby")
+	}
+	if !matchesQuery(pwFree, strings.ToLower(pwFree.SessionID)) {
+		t.Fatalf("exact SessionID must still match password-protected lobby")
+	}
+	if !matchesQuery(pwFree, "streamhost") {
+		t.Fatalf("leader name must still match password-protected lobby")
+	}
+
+	// Clicking 复制 must not copy SessionID; it must open the password modal in copy mode.
+	if err := tester.Click("复制"); err != nil {
+		t.Fatalf("click 复制 failed: %v", err)
+	}
+	tester.Frame()
+	if copied != "" {
+		t.Fatalf("clipboard must remain empty before verification, got %q", copied)
+	}
+	if !tester.HasText("房间密码验证") || !tester.HasText("验证并复制") {
+		t.Fatalf("expected password modal in copy mode")
+	}
+	if err := tester.Click("取消"); err != nil {
+		t.Fatalf("click 取消 failed: %v", err)
+	}
+	tester.Frame()
+	if tester.HasText("房间密码验证") {
+		t.Fatalf("expected password modal to close after 取消")
+	}
+
+	// Clicking 加入 must not join or copy; it must open the password modal in join mode.
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click 加入 failed: %v", err)
+	}
+	tester.Frame()
+	if copied != "" {
+		t.Fatalf("clipboard must remain empty when join is gated by password, got %q", copied)
+	}
+	select {
+	case unexpected := <-bridge.joinedTarget:
+		t.Fatalf("expected no bridge join before password verification, got %+v", unexpected)
+	default:
+	}
+	if !tester.HasText("房间密码验证") || !tester.HasText("验证并加入") {
+		t.Fatalf("expected password modal in join mode")
+	}
+
+	// Submitting empty password shows prompt without consuming anti-bruteforce quota.
+	if err := tester.Click("验证并加入"); err != nil {
+		t.Fatalf("click 验证并加入 failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("请输入房间密码") || app.pwFailCount != 0 {
+		t.Fatalf("expected empty password prompt with failCount=0, got failCount=%d", app.pwFailCount)
+	}
+
+	enterPassword := func(pw string) {
+		if !tester.Focused("房间密码") {
+			if info, ok := tester.Access("房间密码"); ok {
+				tester.ClickAt(info.Bounds.X+info.Bounds.W/2, info.Bounds.Y+info.Bounds.H/2)
+				tester.Frame()
+			}
+		}
+		tester.Key(ui.Cmd, ui.KeyA)
+		tester.Key(0, ui.KeyBackspace)
+		tester.Type(pw)
+		tester.Frame()
+	}
+
+	// 4 wrong attempts -> immediate feedback; 5th wrong attempt -> 5s lockout.
+	for i := 1; i <= 4; i++ {
+		enterPassword(fmt.Sprintf("000%d", i))
+		if err := tester.Click("验证并加入"); err != nil {
+			t.Fatalf("wrong attempt %d click failed: %v", i, err)
+		}
+		tester.Frame()
+		if !tester.HasText("密码错误，请确认后重新输入") {
+			t.Fatalf("expected wrong-password message on attempt %d", i)
+		}
+		if app.pwFailCount != i {
+			t.Fatalf("pwFailCount = %d, want %d", app.pwFailCount, i)
+		}
+	}
+
+	enterPassword("9999")
+	if err := tester.Click("验证并加入"); err != nil {
+		t.Fatalf("5th wrong attempt click failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("密码错误次数过多，请等待 5 秒后再试") {
+		t.Fatalf("expected 5s lockout message after 5th failure")
+	}
+
+	// Even with the right password set while locked out, submit must be blocked.
+	app.pwInput = "2468"
+	app.submitPasswordModal(nil)
+	if !app.pwModalOpen {
+		t.Fatalf("modal must remain open during anti-bruteforce lockout")
+	}
+	select {
+	case unexpected := <-bridge.joinedTarget:
+		t.Fatalf("must not join during lockout, got %+v", unexpected)
+	default:
+	}
+
+	// Advance clock past lockout, type right password, and verify join + reveal.
+	now = now.Add(6 * time.Second)
+	tester.Frame()
+	enterPassword("2468")
+	if err := tester.Click("验证并加入"); err != nil {
+		t.Fatalf("valid password click failed: %v", err)
+	}
+	tester.Frame()
+
+	if app.pwModalOpen || tester.HasText("房间密码验证") {
+		t.Fatalf("expected password modal to close after valid password")
+	}
+	select {
+	case target := <-bridge.joinedTarget:
+		if target.SessionID != pwFree.SessionID || target.IsQuestMatch {
+			t.Fatalf("unexpected join target: %+v", target)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for join after password verification")
+	}
+	if !tester.HasText("已验密码") || !tester.HasText(pwFree.SessionID) {
+		t.Fatalf("expected 已验密码 status and revealed SessionID after verification")
+	}
+
+	// Verified lobby can now copy SessionID without re-prompting.
+	copied = ""
+	if err := tester.Click("复制"); err != nil {
+		t.Fatalf("click 复制 after verify failed: %v", err)
+	}
+	tester.Frame()
+	if copied != pwFree.SessionID {
+		t.Fatalf("copied = %q, want %q", copied, pwFree.SessionID)
+	}
+
+	// Password-protected quest-match lobby is also gated until verified.
+	app.SetLobbies([]playfab.Lobby{pwQuest}, 1)
+	tester.Frame()
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click quest 加入 failed: %v", err)
+	}
+	tester.Frame()
+	if !app.pwModalOpen {
+		t.Fatalf("expected password modal for quest-match room")
+	}
+	enterPassword("2468")
+	if err := tester.Click("验证并加入"); err != nil {
+		t.Fatalf("quest verify click failed: %v", err)
+	}
+	tester.Frame()
+	select {
+	case target := <-bridge.joinedTarget:
+		if !target.IsQuestMatch || target.LobbyID != pwQuest.LobbyID {
+			t.Fatalf("unexpected quest join target: %+v", target)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for quest-match join after password verification")
+	}
+
+	// If host changes room password on refresh, prior verification must be invalidated.
+	pwChanged := pwQuest
+	pwChanged.SetPassword("9999")
+	app.SetLobbies([]playfab.Lobby{pwChanged}, 1)
+	tester.Frame()
+	if app.isLobbyPasswordVerified(pwChanged) {
+		t.Fatalf("expected verification to invalidate when room password changes")
+	}
+	if tester.HasText(pwChanged.SessionID) {
+		t.Fatalf("SessionID must be hidden again after room password changes")
+	}
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click 加入 after password change failed: %v", err)
+	}
+	tester.Frame()
+	if !app.pwModalOpen {
+		t.Fatalf("expected password modal again after host changed password")
 	}
 }

@@ -2,7 +2,6 @@ package uiapp
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 
 	"gbfr-lobby-browser/internal/gamedata"
@@ -60,10 +59,16 @@ func (s ServerSearchSpec) MatchesLobby(lb playfab.Lobby) bool {
 		return lb.QuestID == s.QuestID
 	}
 	if s.QuestIDMin > 0 || s.QuestIDMax > 0 {
-		if lb.QuestID < s.QuestIDMin {
+		qid := lb.QuestID
+		if qid == 0 && !lb.IsQuestMatch && lb.QuestRank > 0 && !s.RequireLocalText {
+			if lo, _, ok := gamedata.QuestIDRangeForRank(lb.QuestRank); ok {
+				qid = lo
+			}
+		}
+		if qid < s.QuestIDMin {
 			return false
 		}
-		if s.QuestIDMax > 0 && lb.QuestID > s.QuestIDMax {
+		if s.QuestIDMax > 0 && qid > s.QuestIDMax {
 			return false
 		}
 		if s.RequireLocalText {
@@ -107,41 +112,11 @@ func isLobbyIDChars(s string) bool {
 }
 
 func parseDifficultyRange(raw string) (minID, maxID int, summary string, ok bool) {
-	norm := strings.ToLower(strings.TrimSpace(raw))
-	norm = strings.ReplaceAll(norm, "·", " ")
-	norm = strings.ReplaceAll(norm, "-", " ")
-	norm = strings.ReplaceAll(norm, "_", " ")
-	compact := strings.Join(strings.Fields(norm), " ")
-	tight := strings.ReplaceAll(compact, " ", "")
-
-	switch tight {
-	case "proud", "p级":
-		return 0x407000, 0x407FFF, "难度 PROUD", true
-	case "maniac", "m级":
-		return 0x406000, 0x406FFF, "难度 MANIAC", true
-	case "extreme", "ex":
-		return 0x405000, 0x405FFF, "难度 EXTREME", true
-	case "veryhard", "vh":
-		return 0x404000, 0x404FFF, "难度 VERY HARD", true
-	case "hard":
-		return 0x403000, 0x403FFF, "难度 HARD", true
-	case "normal":
-		return 0x402000, 0x402FFF, "难度 NORMAL", true
-	case "easy":
-		return 0x401000, 0x401FFF, "难度 EASY", true
-	case "er", "无尽", "终末拉格纳罗斯":
-		return 0x408000, 0x40FFFF, "难度 ER", true
+	_, lo, hi, label, matched := gamedata.ParseDifficultyQuery(raw)
+	if !matched {
+		return 0, 0, "", false
 	}
-
-	// Support "r8".."r15" or "er r11" / "err11"
-	rest := strings.TrimPrefix(tight, "er")
-	if strings.HasPrefix(rest, "r") && len(rest) >= 2 {
-		if n, err := strconv.Atoi(rest[1:]); err == nil && n >= 8 && n <= 15 {
-			base := 0x400000 + (n << 12)
-			return base, base | 0xFFF, fmt.Sprintf("难度 ER · R%d", n), true
-		}
-	}
-	return 0, 0, "", false
+	return lo, hi, "难度 " + label, true
 }
 
 func parseFreeLobbyMeta(raw string) (purpose int, playStyle int, summary string, ok bool) {
