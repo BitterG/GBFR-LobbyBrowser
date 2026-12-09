@@ -12,8 +12,9 @@ var (
 	ColHeaderBg  = ui.Hex("#09111E")
 	ColPanelBg   = ui.Hex("#132034")
 	ColCardBg    = ui.Hex("#16253C")
-	ColOverlayBg = ui.RGBA(11, 20, 36, 0.94)
-	ColBorder    = ui.Hex("#394F70")
+	ColOverlayBg     = ui.RGBA(11, 20, 36, 0.94)
+	ColOverlayBaseBg = ui.RGB(11, 20, 36)
+	ColBorder        = ui.Hex("#394F70")
 
 	ColGold     = ui.Hex("#D4AF5A")
 	ColGoldSoft = ui.Hex("#E7C776")
@@ -108,6 +109,34 @@ func GBFRThemeWithFontSize(fontSize float64) *ui.Theme {
 	t.Radius = 6
 	t.Spacing = 4
 	t.FontSize = float32(fontSize)
+	return t
+}
+
+// GBFROverlayTheme returns a transparent-root overlay theme whose text and background
+// alpha channels are scaled independently for per-pixel composition.
+func GBFROverlayTheme(fontSize, textOpacity, bgOpacity float64) *ui.Theme {
+	t := GBFRThemeWithFontSize(fontSize)
+	textAlpha := float32(config.ClampOverlayTextOpacity(textOpacity))
+	bgAlpha := float32(config.ClampOverlayBgOpacity(bgOpacity))
+	hoverAlpha := bgAlpha
+	if hoverAlpha < 0.22 {
+		hoverAlpha = 0.22
+	}
+	pressAlpha := bgAlpha
+	if pressAlpha < 0.32 {
+		pressAlpha = 0.32
+	}
+
+	t.Background = ui.Transparent
+	t.Surface = ColCardBg.Alpha(bgAlpha)
+	t.SurfaceHover = ui.Hex("#1F3352").Alpha(hoverAlpha)
+	t.SurfacePressed = ui.Hex("#284268").Alpha(pressAlpha)
+	t.Border = ColBorder.Alpha(bgAlpha)
+	t.Text = ColIvory.Alpha(textAlpha)
+	t.TextMuted = ColSilver.Alpha(textAlpha)
+	t.Accent = ColGold.Alpha(textAlpha)
+	t.AccentHover = ColGoldSoft.Alpha(textAlpha)
+	t.Scrollbar = ui.RGBA(147, 170, 199, 0.45*textAlpha)
 	return t
 }
 

@@ -12,35 +12,46 @@ const (
 	AppDirName       = "GBFR-LobbyBrowser"
 	SettingsFileName = "settings.json"
 
-	DefaultFontSize       = 13.0
-	MinFontSize           = 10.0
-	MaxFontSize           = 22.0
-	DefaultOverlayOpacity = 0.85
-	MinOverlayOpacity     = 0.25
-	MaxOverlayOpacity     = 1.0
-	DefaultOverlayWidth   = 440
-	MinOverlayWidth       = 320
-	DefaultOverlayHeight  = 300
-	MinOverlayHeight      = 160
+	DefaultFontSize           = 13.0
+	MinFontSize               = 10.0
+	MaxFontSize               = 22.0
+	DefaultOverlayOpacity     = 0.85
+	MinOverlayOpacity         = 0.25
+	MaxOverlayOpacity         = 1.0
+	DefaultOverlayTextOpacity = 1.0
+	MinOverlayTextOpacity     = 0.25
+	MaxOverlayTextOpacity     = 1.0
+	DefaultOverlayBgOpacity   = 0.85
+	MinOverlayBgOpacity       = 0.0
+	MaxOverlayBgOpacity       = 1.0
+	DefaultOverlayWidth       = 440
+	MinOverlayWidth           = 320
+	MaxOverlayWidth           = 960
+	DefaultOverlayHeight      = 198
+	MinOverlayHeight          = 160
 )
 
 // Settings stores user-configurable UI and overlay preferences.
 type Settings struct {
-	FontSize       float64 `json:"font_size"`
-	OverlayEnabled bool    `json:"overlay_enabled"`
-	OverlayOpacity float64 `json:"overlay_opacity"`
-	OverlayWidth   int     `json:"overlay_width"`
-	OverlayHeight  int     `json:"overlay_height"`
+	FontSize           float64 `json:"font_size"`
+	OverlayEnabled     bool    `json:"overlay_enabled"`
+	OverlayOpacity     float64 `json:"overlay_opacity"`
+	OverlayTextOpacity float64 `json:"overlay_text_opacity"`
+	OverlayBgOpacity   float64 `json:"overlay_bg_opacity"`
+	OverlayWidth       int     `json:"overlay_width"`
+	OverlayHeight      int     `json:"overlay_height"`
 }
 
 // DefaultSettings returns the out-of-the-box configuration.
 func DefaultSettings() Settings {
 	return Settings{
-		FontSize:       DefaultFontSize,
-		OverlayEnabled: false,
-		OverlayOpacity: DefaultOverlayOpacity,
-		OverlayWidth:   DefaultOverlayWidth,
-		OverlayHeight:  DefaultOverlayHeight,
+		FontSize:           DefaultFontSize,
+		OverlayEnabled:     false,
+		OverlayOpacity:     DefaultOverlayOpacity,
+		OverlayTextOpacity: DefaultOverlayTextOpacity,
+		OverlayBgOpacity:   DefaultOverlayBgOpacity,
+		OverlayWidth:       DefaultOverlayWidth,
+		OverlayHeight:      DefaultOverlayHeight,
 	}
 }
 
@@ -72,6 +83,48 @@ func ClampOverlayOpacity(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
+// ClampOverlayTextOpacity clamps overlay text opacity into [MinOverlayTextOpacity, MaxOverlayTextOpacity].
+func ClampOverlayTextOpacity(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return DefaultOverlayTextOpacity
+	}
+	if v < MinOverlayTextOpacity {
+		return MinOverlayTextOpacity
+	}
+	if v > MaxOverlayTextOpacity {
+		return MaxOverlayTextOpacity
+	}
+	return math.Round(v*100) / 100
+}
+
+// ClampOverlayBgOpacity clamps overlay background opacity into [MinOverlayBgOpacity, MaxOverlayBgOpacity].
+func ClampOverlayBgOpacity(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return DefaultOverlayBgOpacity
+	}
+	if v < MinOverlayBgOpacity {
+		return MinOverlayBgOpacity
+	}
+	if v > MaxOverlayBgOpacity {
+		return MaxOverlayBgOpacity
+	}
+	return math.Round(v*100) / 100
+}
+
+// ClampOverlayWidth clamps overlay width into [MinOverlayWidth, MaxOverlayWidth].
+func ClampOverlayWidth(v int) int {
+	if v == 0 {
+		return DefaultOverlayWidth
+	}
+	if v < MinOverlayWidth {
+		return MinOverlayWidth
+	}
+	if v > MaxOverlayWidth {
+		return MaxOverlayWidth
+	}
+	return v
+}
+
 // Normalized returns a copy of s with defaults filled for zero fields and bounds clamped.
 func (s Settings) Normalized() Settings {
 	if s.FontSize == 0 {
@@ -80,17 +133,31 @@ func (s Settings) Normalized() Settings {
 		s.FontSize = ClampFontSize(s.FontSize)
 	}
 
-	if s.OverlayOpacity == 0 {
-		s.OverlayOpacity = DefaultOverlayOpacity
+	legacySplit := s.OverlayTextOpacity == 0 && s.OverlayBgOpacity == 0
+	if legacySplit {
+		s.OverlayTextOpacity = DefaultOverlayTextOpacity
+		if s.OverlayOpacity != 0 && !math.IsNaN(s.OverlayOpacity) && !math.IsInf(s.OverlayOpacity, 0) {
+			s.OverlayOpacity = ClampOverlayOpacity(s.OverlayOpacity)
+			s.OverlayBgOpacity = ClampOverlayBgOpacity(s.OverlayOpacity)
+		} else {
+			s.OverlayOpacity = DefaultOverlayOpacity
+			s.OverlayBgOpacity = DefaultOverlayBgOpacity
+		}
 	} else {
-		s.OverlayOpacity = ClampOverlayOpacity(s.OverlayOpacity)
+		if s.OverlayTextOpacity == 0 {
+			s.OverlayTextOpacity = DefaultOverlayTextOpacity
+		} else {
+			s.OverlayTextOpacity = ClampOverlayTextOpacity(s.OverlayTextOpacity)
+		}
+		s.OverlayBgOpacity = ClampOverlayBgOpacity(s.OverlayBgOpacity)
+		if s.OverlayOpacity == 0 {
+			s.OverlayOpacity = ClampOverlayOpacity(s.OverlayBgOpacity)
+		} else {
+			s.OverlayOpacity = ClampOverlayOpacity(s.OverlayOpacity)
+		}
 	}
 
-	if s.OverlayWidth == 0 {
-		s.OverlayWidth = DefaultOverlayWidth
-	} else if s.OverlayWidth < MinOverlayWidth {
-		s.OverlayWidth = MinOverlayWidth
-	}
+	s.OverlayWidth = ClampOverlayWidth(s.OverlayWidth)
 
 	if s.OverlayHeight == 0 {
 		s.OverlayHeight = DefaultOverlayHeight
@@ -127,7 +194,7 @@ func LoadFrom(path string) (Settings, error) {
 		}
 		return DefaultSettings(), err
 	}
-	s := DefaultSettings()
+	var s Settings
 	if err := json.Unmarshal(data, &s); err != nil {
 		return DefaultSettings(), err
 	}

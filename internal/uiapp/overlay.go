@@ -14,7 +14,10 @@ import (
 	"gbfr-lobby-browser/internal/config"
 )
 
-const overlayStateKey = "gbfr-lobby-browser-overlay"
+const (
+	overlayStateKey        = "gbfr-lobby-browser-overlay-v3"
+	overlayWindowMinHeight = 80
+)
 
 var azureRegionNames = map[string]string{
 	"japaneast":          "日本东部",
@@ -51,12 +54,15 @@ func (a *AppState) SyncOverlayOnStartup() {
 func (a *AppState) SetPartySnapshot(snap *PartySnapshot) {
 	if snap == nil {
 		a.partySnapshot = nil
-		return
+	} else {
+		cp := *snap
+		cp.Peers = append([]PartyPeer(nil), snap.Peers...)
+		a.partySnapshot = &cp
+		a.partyErr = ""
 	}
-	cp := *snap
-	cp.Peers = append([]PartyPeer(nil), snap.Peers...)
-	a.partySnapshot = &cp
-	a.partyErr = ""
+	if a.overlayWin != nil {
+		a.syncOverlayWindowSize()
+	}
 }
 
 // SetOverlayEnabled toggles the always-on-top latency overlay window and its 1s polling loop.
@@ -69,9 +75,12 @@ func (a *AppState) SetOverlayEnabled(enabled bool) {
 			a.overlayWin = a.overlayFactory()
 		}
 		if a.overlayWin != nil {
-			a.overlayWin.SetOpacity(a.settings.OverlayOpacity)
+			a.overlayWin.SetOpacity(1.0)
+			if nh, ok := a.overlayWin.(interface{ NativeHandle() uintptr }); ok {
+				suppressNativeOverlayFrame(nh.NativeHandle())
+			}
 			a.overlayWin.Show()
-			a.ensureOverlayMinHeight()
+			a.syncOverlayWindowSize()
 			a.overlayWin.Invalidate()
 		}
 		a.startOverlayPolling()
@@ -85,21 +94,56 @@ func (a *AppState) SetOverlayEnabled(enabled bool) {
 	a.invalidate()
 }
 
-// SetOverlayOpacity updates and persists the overlay window opacity (clamped 0.25..1.0).
+// SetOverlayOpacity updates overlay background opacity (backward-compatible alias for SetOverlayBgOpacity).
 func (a *AppState) SetOverlayOpacity(opacity float64) {
-	clamped := config.ClampOverlayOpacity(opacity)
-	a.settings.OverlayOpacity = clamped
-	if a.overlayWin != nil {
-		a.overlayWin.SetOpacity(clamped)
-		a.overlayWin.Invalidate()
-	}
-	a.persistSettings()
-	a.invalidate()
+	a.SetOverlayBgOpacity(opacity)
 }
 
-// AdjustOverlayOpacity nudges the overlay opacity by delta and persists it.
+// AdjustOverlayOpacity nudges overlay background opacity by delta and persists it.
 func (a *AppState) AdjustOverlayOpacity(delta float64) {
-	a.SetOverlayOpacity(a.settings.OverlayOpacity + delta)
+	a.AdjustOverlayBgOpacity(delta)
+}
+
+// SetOverlayTextOpacity updates and persists overlay text opacity (clamped 0.25..1.0).
+func (a *AppState) SetOverlayTextOpacity(opacity float64) {
+	clamped := config.ClampOverlayTextOpacity(opacity)
+	a.settings.OverlayTextOpacity = clamped
+	a.persistSettings()
+	a.invalidateAll()
+}
+
+// AdjustOverlayTextOpacity nudges overlay text opacity by delta and persists it.
+func (a *AppState) AdjustOverlayTextOpacity(delta float64) {
+	a.SetOverlayTextOpacity(a.settings.OverlayTextOpacity + delta)
+}
+
+// SetOverlayBgOpacity updates and persists overlay background box opacity (clamped 0.0..1.0).
+func (a *AppState) SetOverlayBgOpacity(opacity float64) {
+	clamped := config.ClampOverlayBgOpacity(opacity)
+	a.settings.OverlayBgOpacity = clamped
+	a.settings.OverlayOpacity = config.ClampOverlayOpacity(clamped)
+	a.persistSettings()
+	a.invalidateAll()
+}
+
+// AdjustOverlayBgOpacity nudges overlay background box opacity by delta and persists it.
+func (a *AppState) AdjustOverlayBgOpacity(delta float64) {
+	a.SetOverlayBgOpacity(a.settings.OverlayBgOpacity + delta)
+}
+
+// SetOverlayWidth updates and persists the overlay window width (clamped 320..960).
+func (a *AppState) SetOverlayWidth(width int) {
+	clamped := config.ClampOverlayWidth(width)
+	a.settings.OverlayWidth = clamped
+	a.persistSettings()
+	if a.overlayWin != nil {
+		_, curH := a.overlayWin.Size()
+		if curH < overlayWindowMinHeight {
+			curH = overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
+		}
+		a.overlayWin.SetSize(clamped, curH)
+	}
+	a.invalidateAll()
 }
 
 func (a *AppState) persistOverlaySize(w overlayWindowHandle) {
@@ -107,9 +151,19 @@ func (a *AppState) persistOverlaySize(w overlayWindowHandle) {
 		return
 	}
 	width, height := w.Size()
-	if width >= config.MinOverlayWidth && height >= config.MinOverlayHeight {
-		a.settings.OverlayWidth = width
+	changed := false
+	if width >= config.MinOverlayWidth {
+		clampedW := config.ClampOverlayWidth(width)
+		if a.settings.OverlayWidth != clampedW {
+			a.settings.OverlayWidth = clampedW
+			changed = true
+		}
+	}
+	if height >= config.MinOverlayHeight && a.settings.OverlayHeight != height {
 		a.settings.OverlayHeight = height
+		changed = true
+	}
+	if changed {
 		a.persistSettings()
 	}
 }
@@ -118,67 +172,133 @@ func (a *AppState) persistOverlaySize(w overlayWindowHandle) {
 // to render the header, 1-line summary, table header, and 4 party rows without clipping.
 func minOverlayHeightForFourRows(fontSize float64) int {
 	fs := config.ClampFontSize(fontSize)
-	h := int(math.Ceil(fs*11.5 + 68))
+	h := int(math.Ceil(fs*11.0 + 54))
 	if h < config.MinOverlayHeight {
 		return config.MinOverlayHeight
 	}
 	return h
 }
 
-func (a *AppState) ensureOverlayMinHeight() {
-	minH := minOverlayHeightForFourRows(a.settings.FontSize)
-	if a.overlayWin != nil {
-		w, h := a.overlayWin.Size()
-		if w < config.MinOverlayWidth {
-			w = a.settings.OverlayWidth
+// overlayHeightForSnapshot computes the tight HWND height for the current overlay state
+// so no empty transparent box sits below placeholder text or fewer than 4 players.
+func overlayHeightForSnapshot(fontSize float64, snap *PartySnapshot, partyErr string) int {
+	fs := config.ClampFontSize(fontSize)
+	if partyErr != "" || snap == nil || !snap.OK || !snap.PartyHooked || snap.ConnectionState == "plugin_unready" ||
+		!snap.InNetwork || snap.ConnectionState == "not_in_room" || len(snap.Peers) == 0 {
+		h := int(math.Ceil(fs*4.4 + 78))
+		if h < overlayWindowMinHeight {
+			return overlayWindowMinHeight
 		}
-		if w < config.MinOverlayWidth {
-			w = config.DefaultOverlayWidth
-		}
-		if h > 0 && h < minH {
-			a.overlayWin.SetSize(w, minH)
-			a.settings.OverlayWidth = w
-			a.settings.OverlayHeight = minH
-			a.persistSettings()
-		}
-		return
+		return h
 	}
-	if a.settings.OverlayHeight < minH {
-		a.settings.OverlayHeight = minH
-		a.persistSettings()
+
+	_, remoteCount := orderOverlayPeers(snap.Peers)
+	if remoteCount == 0 {
+		h := int(math.Ceil(fs*7.4 + 74))
+		if h < overlayWindowMinHeight {
+			return overlayWindowMinHeight
+		}
+		return h
+	}
+
+	fourH := minOverlayHeightForFourRows(fs)
+	rows := len(snap.Peers)
+	if rows >= 4 {
+		return fourH
+	}
+	rowH := int(math.Floor(fs*1.35 + 10))
+	h := fourH - (4-rows)*rowH
+	if h < overlayWindowMinHeight {
+		return overlayWindowMinHeight
+	}
+	return h
+}
+
+func (a *AppState) syncOverlayWindowSize() {
+	wantH := overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
+	w := config.ClampOverlayWidth(a.settings.OverlayWidth)
+	if a.overlayWin != nil {
+		curW, curH := a.overlayWin.Size()
+		if curW >= config.MinOverlayWidth {
+			w = config.ClampOverlayWidth(curW)
+		}
+		if curW != w || curH != wantH {
+			a.overlayWin.SetSize(w, wantH)
+		}
 	}
 }
 
+func (a *AppState) scheduleOverlayGeometry(wantW, wantH int) {
+	if a.overlayWin == nil || a.closed.Load() {
+		return
+	}
+	curW, curH := a.overlayWin.Size()
+	w := curW
+	if wantW > 0 {
+		w = config.ClampOverlayWidth(wantW)
+	} else if w < config.MinOverlayWidth {
+		w = config.ClampOverlayWidth(a.settings.OverlayWidth)
+	}
+	h := curH
+	if wantH > 0 {
+		h = wantH
+		if h < overlayWindowMinHeight {
+			h = overlayWindowMinHeight
+		}
+	} else if h < overlayWindowMinHeight {
+		h = overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
+	}
+	if w == curW && h == curH {
+		return
+	}
+	if wantW > 0 && a.settings.OverlayWidth != w {
+		a.settings.OverlayWidth = w
+		a.persistSettings()
+	}
+	if a.win == nil {
+		a.overlayWin.SetSize(w, h)
+		return
+	}
+	if !a.overlayResizePending.CompareAndSwap(false, true) {
+		return
+	}
+	go func(targetW, targetH int) {
+		a.runOnMain(func() {
+			defer a.overlayResizePending.Store(false)
+			if a.closed.Load() || a.overlayWin == nil {
+				return
+			}
+			cw, ch := a.overlayWin.Size()
+			if cw != targetW || ch != targetH {
+				a.overlayWin.SetSize(targetW, targetH)
+			}
+		})
+	}(w, h)
+}
+
 func (a *AppState) createDefaultOverlayWindow() overlayWindowHandle {
-	w := a.settings.OverlayWidth
-	if w < config.MinOverlayWidth {
-		w = config.DefaultOverlayWidth
-	}
-	h := a.settings.OverlayHeight
-	if h < config.MinOverlayHeight {
-		h = config.DefaultOverlayHeight
-	}
-	if minH := minOverlayHeightForFourRows(a.settings.FontSize); h < minH {
-		h = minH
-	}
+	w := config.ClampOverlayWidth(a.settings.OverlayWidth)
+	h := overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:             "GBFR 房间延迟监控",
-		Width:             w,
-		Height:            h,
-		MinWidth:          config.MinOverlayWidth,
-		MinHeight:         config.MinOverlayHeight,
-		Transparent:       true,
-		AlwaysOnTop:       true,
-		Panel:             true,
-		SkipTaskbar:       true,
-		TitleBarStyle:     mygo.TitleBarHidden,
-		HideWindowButtons: true,
-		CornerRadius:      10,
-		BackgroundColor:   "#00000000",
-		Opacity:           a.settings.OverlayOpacity,
-		StateKey:          overlayStateKey,
-		Content:           ui.View(a.OverlayView),
+		Title:           "GBFR 房间延迟监控",
+		Width:           w,
+		Height:          h,
+		MinWidth:        config.MinOverlayWidth,
+		MinHeight:       overlayWindowMinHeight,
+		Frameless:       true,
+		DisableShadow:   true,
+		DisableResize:   true,
+		CornerRadius:    0,
+		Transparent:     true,
+		AlwaysOnTop:     true,
+		Panel:           true,
+		SkipTaskbar:     true,
+		BackgroundColor: "#00000000",
+		Opacity:         1.0,
+		StateKey:        overlayStateKey,
+		Content:         ui.View(a.OverlayView),
 	})
+	suppressNativeOverlayFrame(win.NativeHandle())
 	win.OnResize(func() {
 		a.persistOverlaySize(win)
 	})
@@ -264,6 +384,7 @@ func (a *AppState) pollPartyOnce(stopCh <-chan struct{}) {
 		if err != nil {
 			a.partyErr = err.Error()
 			a.partySnapshot = nil
+			a.syncOverlayWindowSize()
 		} else {
 			a.partyErr = ""
 			a.SetPartySnapshot(snap)
@@ -274,45 +395,95 @@ func (a *AppState) pollPartyOnce(stopCh <-chan struct{}) {
 
 // OverlayView renders the transparent always-on-top room latency monitor panel.
 func (a *AppState) OverlayView(c *ui.Context) {
-	c.SetTheme(a.theme)
+	textAlpha := float32(config.ClampOverlayTextOpacity(a.settings.OverlayTextOpacity))
+	bgAlpha := float32(config.ClampOverlayBgOpacity(a.settings.OverlayBgOpacity))
+	c.SetTheme(GBFROverlayTheme(a.settings.FontSize, float64(textAlpha), float64(bgAlpha)))
+
+	bgCol := func(col ui.Color) ui.Color { return col.Alpha(bgAlpha) }
+	fgCol := func(col ui.Color) ui.Color { return col.Alpha(textAlpha) }
 
 	statusText, statusBg, statusFg := overlayStatusInfo(a.partySnapshot, a.partyErr)
 
-	ui.Column(c).Fill().Background(ColOverlayBg).Border(1, ColGoldDim).Radius(10).Children(func() {
-		// Draggable top bar + quick opacity/close controls
-		ui.Row(c).Background(ColHeaderBg).Padding(5, 10).Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).DragWindow().Children(func() {
-				ui.Text(c, "GBFR 网络监控").FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft).SingleLine()
-				pillScaled(c, statusText, statusBg, statusFg, a.fontSize(-2))
+	maxCardH := float32(minOverlayHeightForFourRows(a.settings.FontSize))
+	panel := ui.Column(c.Key("overlay-card")).FillWidth().MaxHeight(maxCardH).Clip().Background(bgCol(ColOverlayBaseBg)).Radius(10)
+	if bgAlpha > 0 {
+		panel = panel.Border(1, bgCol(ColGoldDim))
+	}
+	panel.Children(func() {
+		// Draggable top bar + quick text/background opacity and close controls
+		ui.Row(c).Shrink(0).Background(bgCol(ColHeaderBg)).Padding(5, 10).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Grow(1).MinWidth(0).Gap(8).AlignItems(ui.Center).DragWindow().Children(func() {
+				ui.Text(c, "GBFR 网络监控").FontSize(a.fontSize(0)).Bold().TextColor(fgCol(ColGoldSoft)).SingleLine()
+				pillScaled(c, statusText, bgCol(statusBg), fgCol(statusFg), a.fontSize(-2))
 				ui.Spacer(c)
 			})
 
-			if ui.Button(c, "-").Label("降低透明度").Clicked() {
-				a.AdjustOverlayOpacity(-0.10)
+			modeLabel := "底"
+			activeOpacity := a.settings.OverlayBgOpacity
+			if a.overlayTextMode {
+				modeLabel = "字"
+				activeOpacity = a.settings.OverlayTextOpacity
 			}
-			ui.Textf(c, "%d%%", int(math.Round(a.settings.OverlayOpacity*100))).
-				FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
-			if ui.Button(c, "+").Label("提高透明度").Clicked() {
-				a.AdjustOverlayOpacity(0.10)
+			if ui.Button(c, modeLabel).Padding(3, 8).Label("切换透明度调整目标").Clicked() {
+				a.overlayTextMode = !a.overlayTextMode
+				a.invalidateOverlay()
 			}
-			if ui.Button(c, "×").Label("关闭悬浮窗").Clicked() {
+			if ui.Button(c, "-").Padding(3, 8).Label("降低透明度").Clicked() {
+				if a.overlayTextMode {
+					a.AdjustOverlayTextOpacity(-0.10)
+				} else {
+					a.AdjustOverlayBgOpacity(-0.10)
+				}
+			}
+			ui.Textf(c, "%d%%", int(math.Round(activeOpacity*100))).
+				FontSize(a.fontSize(-2)).TextColor(fgCol(ColSilver)).SingleLine()
+			if ui.Button(c, "+").Padding(3, 8).Label("提高透明度").Clicked() {
+				if a.overlayTextMode {
+					a.AdjustOverlayTextOpacity(0.10)
+				} else {
+					a.AdjustOverlayBgOpacity(0.10)
+				}
+			}
+			if ui.Button(c, "×").Padding(3, 8).Label("关闭悬浮窗").Clicked() {
 				a.SetOverlayEnabled(false)
 			}
 		})
 
-		ui.Box(c).Height(1).Background(ColGoldDim)
+		ui.Box(c).Shrink(0).Height(1).Background(bgCol(ColGoldDim))
 
 		// Compact 1-line summary bar
-		a.renderOverlaySummary(c)
+		a.renderOverlaySummary(c, bgAlpha, textAlpha)
 
-		ui.Box(c).Height(1).Background(ColBorder)
+		ui.Box(c).Shrink(0).Height(1).Background(bgCol(ColBorder))
 
 		// Peer table / state view
-		a.renderOverlayPeers(c, statusText)
+		a.renderOverlayPeers(c, statusText, bgAlpha, textAlpha)
+
+		// Invisible right-edge resize handle for frameless WS_POPUP width adjustment.
+		grip := ui.Box(c.Key("overlay-resize-ew")).Absolute().Right(0).Top(0).Width(6).FillHeight().Cursor(ui.CursorResizeEW)
+		if dx, _, ok := grip.Dragged(); ok && dx != 0 {
+			baseW := a.settings.OverlayWidth
+			if a.overlayWin != nil {
+				if cw, _ := a.overlayWin.Size(); cw >= config.MinOverlayWidth {
+					baseW = cw
+				}
+			}
+			a.scheduleOverlayGeometry(baseW+int(math.Round(float64(dx))), 0)
+		}
 	})
+
+	if b := panel.Bounds(); b.H > 0 && a.overlayWin != nil {
+		wantH := int(math.Ceil(float64(b.H)))
+		if cw, ch := a.overlayWin.Size(); cw > 0 && wantH >= overlayWindowMinHeight && ch != wantH {
+			a.scheduleOverlayGeometry(cw, wantH)
+		}
+	}
 }
 
-func (a *AppState) renderOverlaySummary(c *ui.Context) {
+func (a *AppState) renderOverlaySummary(c *ui.Context, bgAlpha, textAlpha float32) {
+	bgCol := func(col ui.Color) ui.Color { return col.Alpha(bgAlpha) }
+	fgCol := func(col ui.Color) ui.Color { return col.Alpha(textAlpha) }
+
 	regionText := "—"
 	relayRTTText := "—"
 	relayRTTColor := ColSilver
@@ -327,81 +498,84 @@ func (a *AppState) renderOverlaySummary(c *ui.Context) {
 		playerCountText = fmt.Sprintf("%d人", len(a.partySnapshot.Peers))
 	}
 
-	ui.Row(c).Background(ColPanelBg).Padding(5, 12).Gap(12).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Shrink(0).Background(bgCol(ColPanelBg)).Padding(5, 12).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "区域:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
-			ui.Text(c, regionText).FontSize(a.fontSize(-1)).Bold().TextColor(ColIvory).SingleLine()
+			ui.Text(c, "区域:").FontSize(a.fontSize(-2)).TextColor(fgCol(ColSilver)).SingleLine()
+			ui.Text(c, regionText).FontSize(a.fontSize(-1)).Bold().TextColor(fgCol(ColIvory)).SingleLine()
 		})
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "中继:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
-			ui.Text(c, relayRTTText).FontSize(a.fontSize(-1)).Bold().TextColor(relayRTTColor).SingleLine()
+			ui.Text(c, "中继:").FontSize(a.fontSize(-2)).TextColor(fgCol(ColSilver)).SingleLine()
+			ui.Text(c, relayRTTText).FontSize(a.fontSize(-1)).Bold().TextColor(fgCol(relayRTTColor)).SingleLine()
 		})
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "人数:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
-			ui.Text(c, playerCountText).FontSize(a.fontSize(-1)).Bold().TextColor(ColIvory).SingleLine()
+			ui.Text(c, "人数:").FontSize(a.fontSize(-2)).TextColor(fgCol(ColSilver)).SingleLine()
+			ui.Text(c, playerCountText).FontSize(a.fontSize(-1)).Bold().TextColor(fgCol(ColIvory)).SingleLine()
 		})
 	})
 }
 
-func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
+func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string, bgAlpha, textAlpha float32) {
+	bgCol := func(col ui.Color) ui.Color { return col.Alpha(bgAlpha) }
+	fgCol := func(col ui.Color) ui.Color { return col.Alpha(textAlpha) }
+
 	snap := a.partySnapshot
 	if snap == nil || !snap.OK || !snap.PartyHooked || snap.ConnectionState == "plugin_unready" {
-		ui.Column(c).Grow(1).Center().Padding(14, 16).Gap(6).Children(func() {
-			ui.Text(c, "未加载插件").FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
+		ui.Column(c).Center().Padding(14, 16).Gap(6).Children(func() {
+			ui.Text(c, "未加载插件").FontSize(a.fontSize(0)).Bold().TextColor(fgCol(ColGoldSoft))
 			ui.Text(c, "请先启动游戏并加载 plugin\\xinput9_1_0.dll").
-				FontSize(a.fontSize(-1)).TextColor(ColSilver)
+				FontSize(a.fontSize(-1)).TextColor(fgCol(ColSilver))
 		})
 		return
 	}
 	if !snap.InNetwork || snap.ConnectionState == "not_in_room" {
-		ui.Column(c).Grow(1).Center().Padding(14, 16).Gap(6).Children(func() {
-			ui.Text(c, "当前未在联机房间中").FontSize(a.fontSize(0)).Bold().TextColor(ColIvory)
+		ui.Column(c).Center().Padding(14, 16).Gap(6).Children(func() {
+			ui.Text(c, "当前未在联机房间中").FontSize(a.fontSize(0)).Bold().TextColor(fgCol(ColIvory))
 			ui.Text(c, "加入自由大厅或进入任务房间后，将实时显示中继与成员延迟").
-				FontSize(a.fontSize(-1)).TextColor(ColSilver)
+				FontSize(a.fontSize(-1)).TextColor(fgCol(ColSilver))
 		})
 		return
 	}
 	if len(snap.Peers) == 0 {
-		ui.Column(c).Grow(1).Center().Padding(14, 16).Gap(6).Children(func() {
-			ui.Text(c, statusText+" · 暂无其他玩家").FontSize(a.fontSize(0)).Bold().TextColor(ColIvory)
+		ui.Column(c).Center().Padding(14, 16).Gap(6).Children(func() {
+			ui.Text(c, statusText+" · 暂无其他玩家").FontSize(a.fontSize(0)).Bold().TextColor(fgCol(ColIvory))
 			ui.Text(c, "等待其他联机成员接入 PlayFab Party 网络…").
-				FontSize(a.fontSize(-1)).TextColor(ColSilver)
+				FontSize(a.fontSize(-1)).TextColor(fgCol(ColSilver))
 		})
 		return
 	}
 
 	orderedPeers, remoteCount := orderOverlayPeers(snap.Peers)
 
-	ui.Column(c).Grow(1).Children(func() {
-		ui.Row(c).Background(ColHeaderBg).Padding(4, 12).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "玩家").FontSize(a.fontSize(-2)).Bold().TextColor(ColSilver).Grow(1)
-			ui.Text(c, "延迟").FontSize(a.fontSize(-2)).Bold().TextColor(ColSilver).Width(64 * a.fontScale())
-			ui.Text(c, "连接状态").FontSize(a.fontSize(-2)).Bold().TextColor(ColSilver).Width(70 * a.fontScale())
-			ui.Text(c, "传输方式").FontSize(a.fontSize(-2)).Bold().TextColor(ColSilver).Width(88 * a.fontScale())
+	ui.Column(c).Shrink(1).MinHeight(0).Children(func() {
+		ui.Row(c).Shrink(0).Background(bgCol(ColHeaderBg)).Padding(4, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "玩家").FontSize(a.fontSize(-2)).Bold().TextColor(fgCol(ColSilver)).Grow(1).MinWidth(0)
+			ui.Text(c, "延迟").FontSize(a.fontSize(-2)).Bold().TextColor(fgCol(ColSilver)).Width(64 * a.fontScale())
+			ui.Text(c, "连接状态").FontSize(a.fontSize(-2)).Bold().TextColor(fgCol(ColSilver)).Width(70 * a.fontScale())
+			ui.Text(c, "传输方式").FontSize(a.fontSize(-2)).Bold().TextColor(fgCol(ColSilver)).Width(88 * a.fontScale())
 		})
 
-		ui.Scroll(c).Grow(1).Children(func() {
+		ui.Scroll(c).Shrink(1).MinHeight(0).Children(func() {
 			ui.Column(c).Children(func() {
 				for idx, peer := range orderedPeers {
 					rowBg := ColWindowBg
 					if idx%2 == 1 {
 						rowBg = ColPanelBg
 					}
-					ui.Row(c).Background(rowBg).Padding(4, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).Background(bgCol(rowBg)).Padding(4, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, formatPeerLabel(peer)).
-							FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine().Grow(1)
+							FontSize(a.fontSize(-1)).TextColor(fgCol(ColIvory)).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 
 						rttText, rttCol := peerLatencyDisplay(peer)
 						ui.Text(c, rttText).
-							FontSize(a.fontSize(-1)).Bold().TextColor(rttCol).SingleLine().Width(64 * a.fontScale())
+							FontSize(a.fontSize(-1)).Bold().TextColor(fgCol(rttCol)).SingleLine().Width(64 * a.fontScale())
 
 						peerStateText, peerStateCol := peerConnectionStatus(peer, snap.ConnectionState)
 						ui.Text(c, peerStateText).
-							FontSize(a.fontSize(-1)).TextColor(peerStateCol).SingleLine().Width(70 * a.fontScale())
+							FontSize(a.fontSize(-1)).TextColor(fgCol(peerStateCol)).SingleLine().Width(70 * a.fontScale())
 
 						ui.Box(c).Width(88 * a.fontScale()).Children(func() {
 							badgeText, badgeBg, badgeFg := transportBadge(peer)
-							pillScaled(c, badgeText, badgeBg, badgeFg, a.fontSize(-2))
+							pillScaled(c, badgeText, bgCol(badgeBg), fgCol(badgeFg), a.fontSize(-2))
 						})
 					})
 				}
@@ -409,7 +583,7 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 				if remoteCount == 0 {
 					ui.Column(c).Center().Padding(10, 12).Children(func() {
 						ui.Text(c, "等待其他联机成员接入…").
-							FontSize(a.fontSize(-1)).TextColor(ColSilver)
+							FontSize(a.fontSize(-1)).TextColor(fgCol(ColSilver))
 					})
 				}
 			})
