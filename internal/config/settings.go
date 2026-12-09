@@ -26,6 +26,7 @@ const (
 	MaxOverlayBgOpacity       = 1.0
 	DefaultOverlayWidth       = 440
 	MinOverlayWidth           = 320
+	MaxOverlayWidth           = 960
 	DefaultOverlayHeight      = 198
 	MinOverlayHeight          = 160
 )
@@ -110,6 +111,20 @@ func ClampOverlayBgOpacity(v float64) float64 {
 	return math.Round(v*100) / 100
 }
 
+// ClampOverlayWidth clamps overlay width into [MinOverlayWidth, MaxOverlayWidth].
+func ClampOverlayWidth(v int) int {
+	if v == 0 {
+		return DefaultOverlayWidth
+	}
+	if v < MinOverlayWidth {
+		return MinOverlayWidth
+	}
+	if v > MaxOverlayWidth {
+		return MaxOverlayWidth
+	}
+	return v
+}
+
 // Normalized returns a copy of s with defaults filled for zero fields and bounds clamped.
 func (s Settings) Normalized() Settings {
 	if s.FontSize == 0 {
@@ -142,11 +157,7 @@ func (s Settings) Normalized() Settings {
 		}
 	}
 
-	if s.OverlayWidth == 0 {
-		s.OverlayWidth = DefaultOverlayWidth
-	} else if s.OverlayWidth < MinOverlayWidth {
-		s.OverlayWidth = MinOverlayWidth
-	}
+	s.OverlayWidth = ClampOverlayWidth(s.OverlayWidth)
 
 	if s.OverlayHeight == 0 {
 		s.OverlayHeight = DefaultOverlayHeight

@@ -417,7 +417,8 @@ func TestFontSizeScalingAndSettingsModal(t *testing.T) {
 		"开启房间延迟悬浮窗",
 		"悬浮窗文字透明度",
 		"悬浮窗背景透明度",
-		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽边缘/四角可调大小",
+		"悬浮窗宽度",
+		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽右侧边缘或使用滑块可调宽度，高度随房间状态自动贴合",
 	} {
 		if !tester.HasText(expected) {
 			t.Fatalf("expected settings modal text %q", expected)
@@ -1144,38 +1145,74 @@ func TestOrderOverlayPeersRegionShortAndAutoExpandHeight(t *testing.T) {
 		}
 	}
 
-	// Verify auto-expand on open and font scale-up without shrinking tall windows.
-	shortOverlay := &mockOverlayWindow{width: 544, height: 220}
+	// Verify overlay HWND height auto-fits state (compact when unready/not-in-room, full 4 rows when populated) and width control clamps cleanly.
+	shortOverlay := &mockOverlayWindow{width: 544, height: 260}
 	app := NewAppState(AppOptions{
 		Settings: config.Settings{
 			FontSize:       17,
 			OverlayOpacity: 0.85,
 			OverlayWidth:   544,
-			OverlayHeight:  220,
+			OverlayHeight:  260,
 		},
 		SaveSettings: func(config.Settings) error { return nil },
 	})
 	defer app.Shutdown()
 	app.overlayFactory = func() overlayWindowHandle { return shortOverlay }
 
+	// Opening in plugin_unready state shrinks HWND tightly below 4-row height (no empty transparent bottom area).
 	app.SetOverlayEnabled(true)
+	_, hUnready := shortOverlay.Size()
+	if hUnready >= minOverlayHeightForFourRows(17) {
+		t.Fatalf("expected plugin_unready overlay height < %d for font 17, got %d", minOverlayHeightForFourRows(17), hUnready)
+	}
+
+	// Entering a 4-player room expands height to fit all 4 rows at font 17 and scales up on font 20.
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       true,
+		ConnectionState: "connected",
+		Peers: []PartyPeer{
+			{Slot: 0, EntityID: "P0", InGameName: "A", RTTMs: 30, ConnectionState: "connected"},
+			{Slot: 1, EntityID: "P1", InGameName: "B", RTTMs: 40, ConnectionState: "connected"},
+			{Slot: 2, EntityID: "P2", InGameName: "C", RTTMs: 50, ConnectionState: "connected"},
+			{Local: true, Slot: 3, EntityID: "L", InGameName: "Me", RTTMs: -1, ConnectionState: "connected"},
+		},
+	})
 	_, h17 := shortOverlay.Size()
 	if h17 < minOverlayHeightForFourRows(17) {
-		t.Fatalf("expected overlay height auto-expanded >= %d for font 17, got %d", minOverlayHeightForFourRows(17), h17)
+		t.Fatalf("expected 4-peer overlay height >= %d for font 17, got %d", minOverlayHeightForFourRows(17), h17)
 	}
 
 	app.SetFontSize(20)
 	_, h20 := shortOverlay.Size()
 	if h20 < minOverlayHeightForFourRows(20) {
-		t.Fatalf("expected overlay height auto-expanded >= %d for font 20, got %d", minOverlayHeightForFourRows(20), h20)
+		t.Fatalf("expected 4-peer overlay height >= %d for font 20, got %d", minOverlayHeightForFourRows(20), h20)
 	}
 
-	// Tall user-resized window must not be shrunk.
-	shortOverlay.SetSize(544, 420)
+	// Leaving room back to not_in_room shrinks HWND back to compact placeholder height.
 	app.SetFontSize(13)
-	_, hTall := shortOverlay.Size()
-	if hTall != 420 {
-		t.Fatalf("expected tall overlay height 420 to stay untouched, got %d", hTall)
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       false,
+		ConnectionState: "not_in_room",
+	})
+	_, hNotInRoom := shortOverlay.Size()
+	if hNotInRoom >= minOverlayHeightForFourRows(13) {
+		t.Fatalf("expected not_in_room overlay height < %d for font 13, got %d", minOverlayHeightForFourRows(13), hNotInRoom)
+	}
+
+	// Width control updates and clamps overlay width cleanly.
+	app.SetOverlayWidth(520)
+	w520, _ := shortOverlay.Size()
+	if w520 != 520 || app.Settings().OverlayWidth != 520 {
+		t.Fatalf("expected overlay width 520, got win=%d settings=%d", w520, app.Settings().OverlayWidth)
+	}
+	app.SetOverlayWidth(180)
+	wMin, _ := shortOverlay.Size()
+	if wMin != config.MinOverlayWidth || app.Settings().OverlayWidth != config.MinOverlayWidth {
+		t.Fatalf("expected clamped min overlay width %d, got win=%d settings=%d", config.MinOverlayWidth, wMin, app.Settings().OverlayWidth)
 	}
 }
 
@@ -1427,6 +1464,33 @@ func TestOverlayFourPeersNoExtraBottomMargin(t *testing.T) {
 		if h-paintedBottom > 12 {
 			t.Fatalf("font %.0f: minOverlayHeightForFourRows %d leaves too much slack above painted bottom %d", fs, h, paintedBottom)
 		}
+	}
+
+	// Verify plugin_unready state snaps attached overlay HWND height to exact painted card bottom (no giant empty outer frame).
+	mockWin := &mockOverlayWindow{width: 440, height: 260}
+	app.SetFontSize(13)
+	app.overlayWin = mockWin
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     false,
+		InNetwork:       false,
+		ConnectionState: "plugin_unready",
+		RelayRTTMs:      -1,
+	})
+	unreadyTester := ui.NewTester(app.OverlayView, 440, 260)
+	unreadyTester.Frame()
+	unreadyTester.Frame() // second frame reads committed panel.Bounds().H and snaps HWND height
+	unreadyImg := unreadyTester.Image()
+	unreadyPaintedBottom := 0
+	for y := 259; y >= 0; y-- {
+		if unreadyImg.RGBAAt(220, y).A > 0 {
+			unreadyPaintedBottom = y + 1
+			break
+		}
+	}
+	_, snappedH := mockWin.Size()
+	if math.Abs(float64(snappedH-unreadyPaintedBottom)) > 2 {
+		t.Fatalf("plugin_unready HWND height %d did not snap tightly to painted card bottom %d", snappedH, unreadyPaintedBottom)
 	}
 }
 

@@ -121,8 +121,23 @@ func (a *AppState) renderSettingsModal(c *ui.Context) {
 					}
 				})
 
+				ui.Column(c).Gap(6).Children(func() {
+					widthVal := float64(config.ClampOverlayWidth(a.settings.OverlayWidth))
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "悬浮窗宽度").FontSize(a.fontSize(0)).TextColor(ColSilver).Grow(1)
+						ui.Textf(c, "%d px", int(math.Round(widthVal))).FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
+					})
+					if ui.Slider(c, &widthVal, float64(config.MinOverlayWidth), float64(config.MaxOverlayWidth)).
+						Step(4).
+						Label("悬浮窗宽度").
+						Grow(1).
+						Changed() {
+						a.SetOverlayWidth(int(math.Round(widthVal)))
+					}
+				})
+
 				ui.Box(c).Background(ColHeaderBg).Border(1, ColBorder).Radius(6).Padding(8, 10).Children(func() {
-					ui.Text(c, "悬浮窗置顶显示，拖动顶部栏可移动，拖拽边缘/四角可调大小").
+					ui.Text(c, "悬浮窗置顶显示，拖动顶部栏可移动，拖拽右侧边缘或使用滑块可调宽度，高度随房间状态自动贴合").
 						FontSize(a.fontSize(-1)).TextColor(ColSilver)
 				})
 			})

@@ -14,7 +14,10 @@ import (
 	"gbfr-lobby-browser/internal/config"
 )
 
-const overlayStateKey = "gbfr-lobby-browser-overlay-v2"
+const (
+	overlayStateKey        = "gbfr-lobby-browser-overlay-v3"
+	overlayWindowMinHeight = 80
+)
 
 var azureRegionNames = map[string]string{
 	"japaneast":          "日本东部",
@@ -51,12 +54,15 @@ func (a *AppState) SyncOverlayOnStartup() {
 func (a *AppState) SetPartySnapshot(snap *PartySnapshot) {
 	if snap == nil {
 		a.partySnapshot = nil
-		return
+	} else {
+		cp := *snap
+		cp.Peers = append([]PartyPeer(nil), snap.Peers...)
+		a.partySnapshot = &cp
+		a.partyErr = ""
 	}
-	cp := *snap
-	cp.Peers = append([]PartyPeer(nil), snap.Peers...)
-	a.partySnapshot = &cp
-	a.partyErr = ""
+	if a.overlayWin != nil {
+		a.syncOverlayWindowSize()
+	}
 }
 
 // SetOverlayEnabled toggles the always-on-top latency overlay window and its 1s polling loop.
@@ -70,8 +76,11 @@ func (a *AppState) SetOverlayEnabled(enabled bool) {
 		}
 		if a.overlayWin != nil {
 			a.overlayWin.SetOpacity(1.0)
+			if nh, ok := a.overlayWin.(interface{ NativeHandle() uintptr }); ok {
+				suppressNativeOverlayFrame(nh.NativeHandle())
+			}
 			a.overlayWin.Show()
-			a.ensureOverlayMinHeight()
+			a.syncOverlayWindowSize()
 			a.overlayWin.Invalidate()
 		}
 		a.startOverlayPolling()
@@ -122,14 +131,39 @@ func (a *AppState) AdjustOverlayBgOpacity(delta float64) {
 	a.SetOverlayBgOpacity(a.settings.OverlayBgOpacity + delta)
 }
 
+// SetOverlayWidth updates and persists the overlay window width (clamped 320..960).
+func (a *AppState) SetOverlayWidth(width int) {
+	clamped := config.ClampOverlayWidth(width)
+	a.settings.OverlayWidth = clamped
+	a.persistSettings()
+	if a.overlayWin != nil {
+		_, curH := a.overlayWin.Size()
+		if curH < overlayWindowMinHeight {
+			curH = overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
+		}
+		a.overlayWin.SetSize(clamped, curH)
+	}
+	a.invalidateAll()
+}
+
 func (a *AppState) persistOverlaySize(w overlayWindowHandle) {
 	if w == nil {
 		return
 	}
 	width, height := w.Size()
-	if width >= config.MinOverlayWidth && height >= config.MinOverlayHeight {
-		a.settings.OverlayWidth = width
+	changed := false
+	if width >= config.MinOverlayWidth {
+		clampedW := config.ClampOverlayWidth(width)
+		if a.settings.OverlayWidth != clampedW {
+			a.settings.OverlayWidth = clampedW
+			changed = true
+		}
+	}
+	if height >= config.MinOverlayHeight && a.settings.OverlayHeight != height {
 		a.settings.OverlayHeight = height
+		changed = true
+	}
+	if changed {
 		a.persistSettings()
 	}
 }
@@ -145,64 +179,126 @@ func minOverlayHeightForFourRows(fontSize float64) int {
 	return h
 }
 
-func (a *AppState) ensureOverlayMinHeight() {
-	minH := minOverlayHeightForFourRows(a.settings.FontSize)
-	if a.overlayWin != nil {
-		w, h := a.overlayWin.Size()
-		if w < config.MinOverlayWidth {
-			w = a.settings.OverlayWidth
+// overlayHeightForSnapshot computes the tight HWND height for the current overlay state
+// so no empty transparent box sits below placeholder text or fewer than 4 players.
+func overlayHeightForSnapshot(fontSize float64, snap *PartySnapshot, partyErr string) int {
+	fs := config.ClampFontSize(fontSize)
+	if partyErr != "" || snap == nil || !snap.OK || !snap.PartyHooked || snap.ConnectionState == "plugin_unready" ||
+		!snap.InNetwork || snap.ConnectionState == "not_in_room" || len(snap.Peers) == 0 {
+		h := int(math.Ceil(fs*4.4 + 78))
+		if h < overlayWindowMinHeight {
+			return overlayWindowMinHeight
 		}
-		if w < config.MinOverlayWidth {
-			w = config.DefaultOverlayWidth
-		}
-		if h > 0 && h < minH {
-			a.overlayWin.SetSize(w, minH)
-			a.settings.OverlayWidth = w
-			a.settings.OverlayHeight = minH
-			a.persistSettings()
-		}
-		return
+		return h
 	}
-	if a.settings.OverlayHeight < minH {
-		a.settings.OverlayHeight = minH
-		a.persistSettings()
+
+	_, remoteCount := orderOverlayPeers(snap.Peers)
+	if remoteCount == 0 {
+		h := int(math.Ceil(fs*7.4 + 74))
+		if h < overlayWindowMinHeight {
+			return overlayWindowMinHeight
+		}
+		return h
+	}
+
+	fourH := minOverlayHeightForFourRows(fs)
+	rows := len(snap.Peers)
+	if rows >= 4 {
+		return fourH
+	}
+	rowH := int(math.Floor(fs*1.35 + 10))
+	h := fourH - (4-rows)*rowH
+	if h < overlayWindowMinHeight {
+		return overlayWindowMinHeight
+	}
+	return h
+}
+
+func (a *AppState) syncOverlayWindowSize() {
+	wantH := overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
+	w := config.ClampOverlayWidth(a.settings.OverlayWidth)
+	if a.overlayWin != nil {
+		curW, curH := a.overlayWin.Size()
+		if curW >= config.MinOverlayWidth {
+			w = config.ClampOverlayWidth(curW)
+		}
+		if curW != w || curH != wantH {
+			a.overlayWin.SetSize(w, wantH)
+		}
 	}
 }
 
+func (a *AppState) scheduleOverlayGeometry(wantW, wantH int) {
+	if a.overlayWin == nil || a.closed.Load() {
+		return
+	}
+	curW, curH := a.overlayWin.Size()
+	w := curW
+	if wantW > 0 {
+		w = config.ClampOverlayWidth(wantW)
+	} else if w < config.MinOverlayWidth {
+		w = config.ClampOverlayWidth(a.settings.OverlayWidth)
+	}
+	h := curH
+	if wantH > 0 {
+		h = wantH
+		if h < overlayWindowMinHeight {
+			h = overlayWindowMinHeight
+		}
+	} else if h < overlayWindowMinHeight {
+		h = overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
+	}
+	if w == curW && h == curH {
+		return
+	}
+	if wantW > 0 && a.settings.OverlayWidth != w {
+		a.settings.OverlayWidth = w
+		a.persistSettings()
+	}
+	if a.win == nil {
+		a.overlayWin.SetSize(w, h)
+		return
+	}
+	if !a.overlayResizePending.CompareAndSwap(false, true) {
+		return
+	}
+	go func(targetW, targetH int) {
+		a.runOnMain(func() {
+			defer a.overlayResizePending.Store(false)
+			if a.closed.Load() || a.overlayWin == nil {
+				return
+			}
+			cw, ch := a.overlayWin.Size()
+			if cw != targetW || ch != targetH {
+				a.overlayWin.SetSize(targetW, targetH)
+			}
+		})
+	}(w, h)
+}
+
 func (a *AppState) createDefaultOverlayWindow() overlayWindowHandle {
-	w := a.settings.OverlayWidth
-	if w < config.MinOverlayWidth {
-		w = config.DefaultOverlayWidth
-	}
-	h := a.settings.OverlayHeight
-	if h < config.MinOverlayHeight {
-		h = config.DefaultOverlayHeight
-	}
-	minH := minOverlayHeightForFourRows(a.settings.FontSize)
-	if h == 300 && minH < 300 {
-		h = minH
-	}
-	if h < minH {
-		h = minH
-	}
+	w := config.ClampOverlayWidth(a.settings.OverlayWidth)
+	h := overlayHeightForSnapshot(a.settings.FontSize, a.partySnapshot, a.partyErr)
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:             "GBFR 房间延迟监控",
-		Width:             w,
-		Height:            h,
-		MinWidth:          config.MinOverlayWidth,
-		MinHeight:         config.MinOverlayHeight,
-		Transparent:       true,
-		AlwaysOnTop:       true,
-		Panel:             true,
-		SkipTaskbar:       true,
-		TitleBarStyle:     mygo.TitleBarHidden,
-		HideWindowButtons: true,
-		CornerRadius:      10,
-		BackgroundColor:   "#00000000",
-		Opacity:           1.0,
-		StateKey:          overlayStateKey,
-		Content:           ui.View(a.OverlayView),
+		Title:           "GBFR 房间延迟监控",
+		Width:           w,
+		Height:          h,
+		MinWidth:        config.MinOverlayWidth,
+		MinHeight:       overlayWindowMinHeight,
+		Frameless:       true,
+		DisableShadow:   true,
+		DisableResize:   true,
+		CornerRadius:    0,
+		Transparent:     true,
+		AlwaysOnTop:     true,
+		Panel:           true,
+		SkipTaskbar:     true,
+		BackgroundColor: "#00000000",
+		Opacity:         1.0,
+		StateKey:        overlayStateKey,
+		Content:         ui.View(a.OverlayView),
 	})
+	suppressNativeOverlayFrame(win.NativeHandle())
 	win.OnResize(func() {
 		a.persistOverlaySize(win)
 	})
@@ -288,6 +384,7 @@ func (a *AppState) pollPartyOnce(stopCh <-chan struct{}) {
 		if err != nil {
 			a.partyErr = err.Error()
 			a.partySnapshot = nil
+			a.syncOverlayWindowSize()
 		} else {
 			a.partyErr = ""
 			a.SetPartySnapshot(snap)
@@ -307,7 +404,8 @@ func (a *AppState) OverlayView(c *ui.Context) {
 
 	statusText, statusBg, statusFg := overlayStatusInfo(a.partySnapshot, a.partyErr)
 
-	panel := ui.Column(c).FillWidth().MaxHeightPercent(100).Clip().Background(bgCol(ColOverlayBaseBg)).Radius(10)
+	maxCardH := float32(minOverlayHeightForFourRows(a.settings.FontSize))
+	panel := ui.Column(c.Key("overlay-card")).FillWidth().MaxHeight(maxCardH).Clip().Background(bgCol(ColOverlayBaseBg)).Radius(10)
 	if bgAlpha > 0 {
 		panel = panel.Border(1, bgCol(ColGoldDim))
 	}
@@ -360,7 +458,26 @@ func (a *AppState) OverlayView(c *ui.Context) {
 
 		// Peer table / state view
 		a.renderOverlayPeers(c, statusText, bgAlpha, textAlpha)
+
+		// Invisible right-edge resize handle for frameless WS_POPUP width adjustment.
+		grip := ui.Box(c.Key("overlay-resize-ew")).Absolute().Right(0).Top(0).Width(6).FillHeight().Cursor(ui.CursorResizeEW)
+		if dx, _, ok := grip.Dragged(); ok && dx != 0 {
+			baseW := a.settings.OverlayWidth
+			if a.overlayWin != nil {
+				if cw, _ := a.overlayWin.Size(); cw >= config.MinOverlayWidth {
+					baseW = cw
+				}
+			}
+			a.scheduleOverlayGeometry(baseW+int(math.Round(float64(dx))), 0)
+		}
 	})
+
+	if b := panel.Bounds(); b.H > 0 && a.overlayWin != nil {
+		wantH := int(math.Ceil(float64(b.H)))
+		if cw, ch := a.overlayWin.Size(); cw > 0 && wantH >= overlayWindowMinHeight && ch != wantH {
+			a.scheduleOverlayGeometry(cw, wantH)
+		}
+	}
 }
 
 func (a *AppState) renderOverlaySummary(c *ui.Context, bgAlpha, textAlpha float32) {

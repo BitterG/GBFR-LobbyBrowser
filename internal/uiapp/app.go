@@ -161,10 +161,11 @@ type AppState struct {
 	overlayFactory   func() overlayWindowHandle
 	partySnapshot    *PartySnapshot
 	partyErr         string
-	overlayPollMu    sync.Mutex
-	stopOverlayPoll  chan struct{}
-	overlayPollingOn bool
-	overlayTextMode  bool
+	overlayPollMu        sync.Mutex
+	stopOverlayPoll      chan struct{}
+	overlayPollingOn     bool
+	overlayTextMode      bool
+	overlayResizePending atomic.Bool
 
 	loading       bool
 	errText       string
@@ -327,7 +328,7 @@ func (a *AppState) SetFontSize(sz float64) {
 	}
 	a.tableState.RowHeight = RowHeightForFontSize(clamped)
 	if a.overlayWin != nil {
-		a.ensureOverlayMinHeight()
+		a.syncOverlayWindowSize()
 	}
 	a.persistSettings()
 	a.invalidateAll()
