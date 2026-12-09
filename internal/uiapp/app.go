@@ -194,6 +194,13 @@ type AppState struct {
 	overlayPollingOn     bool
 	overlayTextMode      bool
 	overlayResizePending atomic.Bool
+	overlayGeoMu         sync.Mutex
+	overlayPendingGeo    overlayGeometryReq
+	overlayInvalidateDue atomic.Bool
+	overlayManualHeight  int
+	lastOverlayNaturalH  int
+	lastOverlaySig       overlayLayoutSig
+	overlayDrag          overlayDragState
 
 	loading       bool
 	errText       string
@@ -366,7 +373,7 @@ func (a *AppState) SetFontSize(sz float64) {
 	}
 	a.tableState.RowHeight = RowHeightForFontSize(clamped)
 	if a.overlayWin != nil {
-		a.syncOverlayWindowSize()
+		a.onOverlayContentChanged()
 	}
 	a.persistSettings()
 	a.invalidateAll()

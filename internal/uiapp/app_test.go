@@ -419,7 +419,7 @@ func TestFontSizeScalingAndSettingsModal(t *testing.T) {
 		"悬浮窗文字透明度",
 		"悬浮窗背景透明度",
 		"悬浮窗宽度",
-		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽右侧边缘或使用滑块可调宽度，高度随房间状态自动贴合",
+		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽左右/底部边缘或右下角可调整大小，高度默认自动贴合（手动调整高度后可点“自适应”或双击底边恢复）",
 	} {
 		if !tester.HasText(expected) {
 			t.Fatalf("expected settings modal text %q", expected)
@@ -2564,5 +2564,239 @@ func TestHeaderLogoBitmap(t *testing.T) {
 	}
 	if !tester.HasText("联机大厅搜索器") {
 		t.Fatalf("expected roomy desktop header title text at 1280x720")
+	}
+}
+
+func TestOverlayAutoHeightFromShortViewportAndWrap(t *testing.T) {
+	mockWin := &mockOverlayWindow{width: 440, height: 90}
+	app := NewAppState(AppOptions{
+		Settings: config.Settings{
+			FontSize:           13,
+			OverlayEnabled:     true,
+			OverlayTextOpacity: 1.0,
+			OverlayBgOpacity:   0.85,
+			OverlayWidth:       440,
+			OverlayHeight:      90,
+		},
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+	app.overlayWin = mockWin
+
+	// 1. Start intentionally cramped at 440x90 and enter a 4-player room:
+	//    card must NOT be collapsed by the 90px viewport and must expand mockWin to fit all 4 rows.
+	fourPeers := &PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       true,
+		ConnectionState: "connected",
+		Region:          "japaneast",
+		RelayRTTMs:      36,
+		Peers: []PartyPeer{
+			{Slot: 0, EntityID: "P1", InGameName: "Gran", Platform: "Steam", RTTMs: 28, ConnectionState: "connected", ConnectionType: "direct"},
+			{Slot: 1, EntityID: "P2", InGameName: "Djeeta", Platform: "PS5", RTTMs: 44, ConnectionState: "connected", ConnectionType: "relay", IsRelay: true},
+			{Slot: 2, EntityID: "P3", InGameName: "Narmaya", Platform: "Steam", RTTMs: 52, ConnectionState: "connected", ConnectionType: "direct"},
+			{Local: true, Slot: 3, EntityID: "LOCAL", InGameName: "苦瓜", Platform: "Steam", RTTMs: -1, ConnectionState: "connected"},
+		},
+	}
+	app.SetPartySnapshot(fourPeers)
+
+	tester := ui.NewTester(app.OverlayView, 440, 90)
+	tester.Frame()
+	tester.Frame()
+
+	_, h4 := mockWin.Size()
+	if h4 < 180 {
+		t.Fatalf("expected cramped 90px overlay to expand to 4-row natural height >= 180, got %d", h4)
+	}
+	tester.SetSize(440, h4)
+	tester.Frame()
+	row4, ok := tester.Find("苦瓜 [Steam] (本机)")
+	if !ok {
+		t.Fatalf("expected 4th peer row visible after auto-expand to %dpx", h4)
+	}
+	if row4.Y+row4.H > float32(h4) {
+		t.Fatalf("4th peer row bottom %.1f clipped past expanded height %d", row4.Y+row4.H, h4)
+	}
+	img4 := tester.Image()
+	paintedBottom4 := 0
+	for y := h4 - 1; y >= 0; y-- {
+		if img4.RGBAAt(220, y).A > 0 {
+			paintedBottom4 = y + 1
+			break
+		}
+	}
+	if math.Abs(float64(h4-paintedBottom4)) > 2 {
+		t.Fatalf("4-row auto-height %d does not hug painted card bottom %d", h4, paintedBottom4)
+	}
+
+	// 2. Drop from 4 peers to 2 peers: height must shrink tightly.
+	twoPeers := &PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       true,
+		ConnectionState: "connected",
+		Region:          "japaneast",
+		RelayRTTMs:      36,
+		Peers: []PartyPeer{
+			{Slot: 0, EntityID: "P1", InGameName: "Gran", Platform: "Steam", RTTMs: 28, ConnectionState: "connected", ConnectionType: "direct"},
+			{Local: true, Slot: 1, EntityID: "LOCAL", InGameName: "苦瓜", Platform: "Steam", RTTMs: -1, ConnectionState: "connected"},
+		},
+	}
+	app.SetPartySnapshot(twoPeers)
+	tester.Frame()
+	tester.Frame()
+	_, h2 := mockWin.Size()
+	if h2 >= h4-30 {
+		t.Fatalf("expected 2-peer overlay height (%d) to shrink well below 4-peer height (%d)", h2, h4)
+	}
+
+	// 3. Narrow width to 320px in plugin_unready (wrapped tip text) starting from cramped 90px:
+	//    height must expand to fit wrapped lines without clipping.
+	unready := &PartySnapshot{
+		OK:              true,
+		PartyHooked:     false,
+		InNetwork:       false,
+		ConnectionState: "plugin_unready",
+		RelayRTTMs:      -1,
+	}
+	app.SetPartySnapshot(unready)
+	app.SetOverlayWidth(320)
+	mockWin.SetSize(320, 90)
+	tester.SetSize(320, 90)
+	tester.Frame()
+	tester.Frame()
+	wNarrow, hNarrow := mockWin.Size()
+	if wNarrow != 320 {
+		t.Fatalf("expected narrow width 320, got %d", wNarrow)
+	}
+	tester.SetSize(320, hNarrow)
+	tester.Frame()
+	tipRect, ok := tester.Find("启动游戏后将自动部署并接入内置直连插件（无需手动放置 DLL）")
+	if !ok {
+		t.Fatalf("expected plugin_unready prompt text at 320px")
+	}
+	if tipRect.Y+tipRect.H > float32(hNarrow) {
+		t.Fatalf("wrapped prompt bottom %.1f clipped past auto-fitted narrow height %d", tipRect.Y+tipRect.H, hNarrow)
+	}
+
+	// 4. Repeated 1s polling SetPartySnapshot calls must NOT bounce height back to rough formula.
+	for i := 0; i < 4; i++ {
+		app.SetPartySnapshot(unready)
+		_, hAfterPoll := mockWin.Size()
+		if hAfterPoll != hNarrow {
+			t.Fatalf("poll #%d bounced overlay height from %d to %d", i+1, hNarrow, hAfterPoll)
+		}
+	}
+}
+
+func TestOverlayMultiEdgeAndCornerDragResize(t *testing.T) {
+	mockWin := &mockOverlayWindow{width: 440, height: 140}
+	app := NewAppState(AppOptions{
+		Settings: config.Settings{
+			FontSize:           13,
+			OverlayEnabled:     true,
+			OverlayTextOpacity: 1.0,
+			OverlayBgOpacity:   0.85,
+			OverlayWidth:       440,
+			OverlayHeight:      140,
+		},
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+	app.overlayWin = mockWin
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       false,
+		ConnectionState: "not_in_room",
+		RelayRTTMs:      -1,
+	})
+
+	tester := ui.NewTester(app.OverlayView, 440, 140)
+	tester.Frame()
+	tester.Frame()
+	_, naturalH := mockWin.Size()
+	tester.SetSize(440, naturalH)
+	tester.Frame()
+
+	// 1. Verify resize cursors across all 5 edge/corner zones.
+	cursorChecks := []struct {
+		name string
+		x, y float32
+		want ui.Cursor
+	}{
+		{"east", 437, 60, ui.CursorResizeEW},
+		{"west", 3, 60, ui.CursorResizeEW},
+		{"south", 220, float32(naturalH) - 3, ui.CursorResizeNS},
+		{"southEast", 435, float32(naturalH) - 4, ui.CursorResizeNWSE},
+		{"southWest", 4, float32(naturalH) - 4, ui.CursorResizeNESW},
+	}
+	for _, cc := range cursorChecks {
+		tester.Move(cc.x, cc.y)
+		if got := tester.Cursor(); got != cc.want {
+			t.Fatalf("%s handle at (%.1f, %.1f): cursor = %v, want %v", cc.name, cc.x, cc.y, got, cc.want)
+		}
+	}
+
+	// 2. High-polling sub-DIP drag (150 steps x 0.4 DIP = +60 DIP) on right edge must accumulate cleanly without rounding to 0.
+	tester.Move(437, 60)
+	tester.Press(437, 60)
+	for i := 1; i <= 150; i++ {
+		tester.Move(437+float32(i)*0.4, 60)
+	}
+	tester.Release(497, 60)
+	wAfterEast, _ := mockWin.Size()
+	if wAfterEast != 500 || app.Settings().OverlayWidth != 500 {
+		t.Fatalf("expected sub-DIP east drag to widen overlay to 500, got win=%d settings=%d", wAfterEast, app.Settings().OverlayWidth)
+	}
+	if app.overlayManualHeight != 0 {
+		t.Fatalf("horizontal east drag should keep auto-height active (manualHeight=0), got %d", app.overlayManualHeight)
+	}
+
+	// 3. Diagonal bottom-right corner drag adjusts BOTH width & height, shows "自适应", and clicking it resets height.
+	tester.SetSize(500, naturalH)
+	tester.Frame()
+	seX, seY := float32(495), float32(naturalH)-4
+	tester.Move(seX, seY)
+	tester.Press(seX, seY)
+	tester.Move(seX+40, seY+55)
+	tester.Release(seX+40, seY+55)
+
+	wSE, hSE := mockWin.Size()
+	if wSE != 540 || hSE != naturalH+55 {
+		t.Fatalf("expected SE corner drag (+40,+55) -> (540,%d), got (%d,%d)", naturalH+55, wSE, hSE)
+	}
+	if app.overlayManualHeight != naturalH+55 {
+		t.Fatalf("expected overlayManualHeight=%d, got %d", naturalH+55, app.overlayManualHeight)
+	}
+
+	tester.SetSize(wSE, hSE)
+	tester.Frame()
+	if !tester.HasText("自适应") {
+		t.Fatalf("expected '自适应' auto-height reset button in header after manual height drag")
+	}
+	if err := tester.Click("自适应"); err != nil {
+		t.Fatalf("click '自适应' failed: %v", err)
+	}
+	tester.Frame()
+	if app.overlayManualHeight != 0 {
+		t.Fatalf("expected clicking '自适应' to clear overlayManualHeight, got %d", app.overlayManualHeight)
+	}
+	_, hReset := mockWin.Size()
+	if math.Abs(float64(hReset-naturalH)) > 2 {
+		t.Fatalf("expected height after '自适应' reset near %d, got %d", naturalH, hReset)
+	}
+
+	// 4. Left-edge drag expands width when dragging left (negative dx).
+	tester.SetSize(540, naturalH)
+	tester.Frame()
+	tester.Move(3, 60)
+	tester.Press(3, 60)
+	tester.Move(-37, 60)
+	tester.Release(-37, 60)
+	wWest, _ := mockWin.Size()
+	if wWest != 580 {
+		t.Fatalf("expected west drag (-40) to widen overlay from 540 to 580, got %d", wWest)
 	}
 }
