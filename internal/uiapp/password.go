@@ -157,12 +157,19 @@ func (a *AppState) submitPasswordModal(c *ui.Context) {
 
 func (a *AppState) renderPasswordModal(c *ui.Context) {
 	ui.Modal(c, &a.pwModalOpen, func() {
+		winW, winH := c.Size()
 		width := float32(440)
 		if scaled := 420 * a.fontScale(); scaled > width {
 			width = scaled
 		}
 		if width > 580 {
 			width = 580
+		}
+		if winW > 160 && width > winW-84 {
+			width = winW - 84
+			if width < 240 {
+				width = 240
+			}
 		}
 
 		target := a.pwModalLobby
@@ -175,61 +182,75 @@ func (a *AppState) renderPasswordModal(c *ui.Context) {
 			c.After(250 * time.Millisecond)
 		}
 
-		ui.Column(c).Width(width).Padding(18, 20).Gap(12).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
-				ui.Column(c).Gap(2).Grow(1).Children(func() {
-					ui.Text(c, "房间密码验证").FontSize(a.fontSize(3)).Bold().TextColor(ColGoldSoft)
-					ui.Text(c, "该房间受密码保护，请输入正确密码后继续").FontSize(a.fontSize(-1)).TextColor(ColSilver)
+		modalCol := ui.Column(c).Width(width).Padding(2, 4).Gap(10).Clip()
+		if winH > 160 {
+			maxH := winH - 84
+			if maxH < 180 {
+				maxH = 180
+			}
+			modalCol = modalCol.MaxHeight(maxH)
+		}
+
+		modalCol.Children(func() {
+			ui.Row(c).Shrink(0).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Column(c).Gap(2).Grow(1).MinWidth(0).Children(func() {
+					ui.Text(c, "房间密码验证").FontSize(a.fontSize(3)).Bold().TextColor(ColGoldSoft).SingleLine().Ellipsis("…").MinWidth(0)
+					ui.Text(c, "该房间受密码保护，请输入正确密码后继续").FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine().Ellipsis("…").MinWidth(0)
 				})
 				if ui.Button(c, "关闭").Clicked() {
 					a.closePasswordModal()
 				}
 			})
 
-			ui.Box(c).Height(1).Background(ColGoldDim)
+			ui.Box(c).Shrink(0).Height(1).Background(ColGoldDim)
 
-			ui.Box(c).Background(ColHeaderBg).Border(1, ColBorder).Radius(6).Padding(8, 10).Children(func() {
-				ui.Column(c).Gap(4).Children(func() {
-					ui.Text(c, target.QuestName).FontSize(a.fontSize(0)).Bold().TextColor(ColIvory).SingleLine()
-					ui.Textf(c, "房主: %s (%s)", target.LeaderName, target.PlatformLabel).
-						FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine()
+			var submitted bool
+			ui.Scroll(c).Shrink(1).MinHeight(0).KeepScrollbars(true).Children(func() {
+				ui.Column(c).Gap(10).Children(func() {
+					ui.Box(c).Background(ColHeaderBg).Border(1, ColBorder).Radius(6).Padding(8, 10).Children(func() {
+						ui.Column(c).Gap(4).Children(func() {
+							ui.Text(c, target.QuestName).FontSize(a.fontSize(0)).Bold().TextColor(ColIvory).SingleLine().Ellipsis("…").MinWidth(0)
+							ui.Textf(c, "房主: %s (%s)", target.LeaderName, target.PlatformLabel).
+								FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine().Ellipsis("…").MinWidth(0)
+						})
+					})
+
+					inp := ui.TextInput(c, &a.pwInput).
+						Placeholder("请输入房间密码…").
+						Label("房间密码").
+						MaxLength(32).
+						AutoFocus().
+						Disabled(lockSec > 0).
+						FillWidth()
+					if !a.pwShowPlain {
+						inp = inp.Password()
+					}
+					if inp.Changed() && a.pwErrText != "" {
+						a.pwErrText = ""
+					}
+					submitted = inp.Submitted()
+
+					ui.Row(c).AlignItems(ui.Center).Children(func() {
+						ui.Checkbox(c, &a.pwShowPlain, "显示密码")
+					})
+
+					if lockSec > 0 || a.pwErrText != "" {
+						msg := a.pwErrText
+						if lockSec > 0 {
+							msg = fmt.Sprintf("密码错误次数过多，请等待 %d 秒后再试", lockSec)
+						}
+						ui.Box(c).Background(ColErrBg).Border(1, ColErrBorder).Radius(6).Padding(8, 10).Children(func() {
+							ui.Text(c, msg).FontSize(a.fontSize(-1)).TextColor(ColErrText)
+						})
+					}
 				})
 			})
-
-			inp := ui.TextInput(c, &a.pwInput).
-				Placeholder("请输入房间密码…").
-				Label("房间密码").
-				MaxLength(32).
-				AutoFocus().
-				Disabled(lockSec > 0).
-				FillWidth()
-			if !a.pwShowPlain {
-				inp = inp.Password()
-			}
-			if inp.Changed() && a.pwErrText != "" {
-				a.pwErrText = ""
-			}
-			submitted := inp.Submitted()
-
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Checkbox(c, &a.pwShowPlain, "显示密码")
-			})
-
-			if lockSec > 0 || a.pwErrText != "" {
-				msg := a.pwErrText
-				if lockSec > 0 {
-					msg = fmt.Sprintf("密码错误次数过多，请等待 %d 秒后再试", lockSec)
-				}
-				ui.Box(c).Background(ColErrBg).Border(1, ColErrBorder).Radius(6).Padding(8, 10).Children(func() {
-					ui.Text(c, msg).FontSize(a.fontSize(-1)).TextColor(ColErrText)
-				})
-			}
 
 			confirmLabel := "验证并加入"
 			if a.pwModalAction == passwordActionCopy {
 				confirmLabel = "验证并复制"
 			}
-			ui.Row(c).Justify(ui.End).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Shrink(0).Justify(ui.End).Gap(8).AlignItems(ui.Center).Children(func() {
 				if ui.Button(c, "取消").Clicked() {
 					a.closePasswordModal()
 				}

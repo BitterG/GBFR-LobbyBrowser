@@ -64,16 +64,66 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
+		work := mygo.Screen.PrimaryDisplay().WorkArea
+		initW, initH := 1160, 680
+		if work.Width > 0 && work.Height > 0 {
+			initW = int(float64(work.Width) * 0.88)
+			if initW < 760 {
+				initW = 760
+			}
+			if initW > 1260 {
+				initW = 1260
+			}
+			if initW > work.Width-24 {
+				initW = work.Width - 24
+				if initW < 560 {
+					initW = 560
+				}
+			}
+
+			initH = int(float64(work.Height) * 0.86)
+			if initH < 460 {
+				initH = 460
+			}
+			if initH > 740 {
+				initH = 740
+			}
+			if initH > work.Height-24 {
+				initH = work.Height - 24
+				if initH < 360 {
+					initH = 360
+				}
+			}
+		}
+
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title:           "GBFR 大厅搜索器 — Granblue Fantasy: Relink",
-			Width:           1260,
-			Height:          760,
-			MinWidth:        720,
-			MinHeight:       420,
+			Width:           initW,
+			Height:          initH,
+			MinWidth:        560,
+			MinHeight:       360,
 			BackgroundColor: "#0D1726",
-			StateKey:        "gbfr-lobby-browser-main",
+			StateKey:        "gbfr-lobby-browser-main-v2",
 			Content:         ui.View(appState.View),
 		})
+		if work.Width > 0 && work.Height > 0 {
+			if cw, ch := win.Size(); cw > work.Width || ch > work.Height {
+				nw, nh := cw, ch
+				if nw > work.Width-16 {
+					nw = work.Width - 16
+				}
+				if nh > work.Height-16 {
+					nh = work.Height - 16
+				}
+				if nw < 560 {
+					nw = 560
+				}
+				if nh < 360 {
+					nh = 360
+				}
+				win.SetSize(nw, nh)
+			}
+		}
 		appState.SetWindow(win)
 		appState.SyncOverlayOnStartup()
 		win.OnClosed(func() {

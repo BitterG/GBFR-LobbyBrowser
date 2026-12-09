@@ -2314,3 +2314,234 @@ func TestPasswordProtectedLobbyVerificationAndAntiBruteforce(t *testing.T) {
 		t.Fatalf("expected password modal again after host changed password")
 	}
 }
+
+func TestLaptopSmallScreenAdaptiveLayoutAndModals(t *testing.T) {
+	// Verify 3-tier column breakpoints across desktop, laptop, and split-screen viewports.
+	tierCases := []struct {
+		name     string
+		availW   float32
+		scale    float32
+		wantTier int
+		wantCols int
+	}{
+		{name: "desktop_1280_13px", availW: 1280, scale: 1.0, wantTier: 1, wantCols: 9},
+		{name: "laptop_1280_17px", availW: 1280, scale: 17.0 / 13.0, wantTier: 2, wantCols: 7},
+		{name: "laptop_960_13px", availW: 960, scale: 1.0, wantTier: 2, wantCols: 7},
+		{name: "split_580_13px", availW: 580, scale: 1.0, wantTier: 3, wantCols: 5},
+		{name: "narrow_900_20px", availW: 900, scale: 20.0 / 13.0, wantTier: 3, wantCols: 5},
+	}
+	for _, tc := range tierCases {
+		cols, tier := computeTableColumns(tc.availW, tc.scale)
+		if tier != tc.wantTier || len(cols) != tc.wantCols {
+			t.Fatalf("%s: got tier=%d cols=%d, want tier=%d cols=%d", tc.name, tier, len(cols), tc.wantTier, tc.wantCols)
+		}
+	}
+
+	var copied string
+	bridge := &mockBridge{
+		ready:        true,
+		joined:       make(chan string, 4),
+		joinedTarget: make(chan JoinTarget, 4),
+		joinTimeout:  make(chan time.Duration, 4),
+	}
+	app := NewAppState(AppOptions{
+		Bridge:       bridge,
+		CopyFn:       func(s string) { copied = s },
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+	app.SetBridgeReady(true)
+
+	lobbies := make([]playfab.Lobby, 0, 20)
+	for i := 0; i < 20; i++ {
+		lobbies = append(lobbies, playfab.Lobby{
+			LobbyID:          fmt.Sprintf("lobby-laptop-%02d", i),
+			SessionID:        fmt.Sprintf("LAPTOP%010d", i),
+			ConnectionString: fmt.Sprintf("conn-laptop-%02d", i),
+			QuestID:          402000 + i,
+			QuestHex:         fmt.Sprintf("%06X", 402000+i),
+			QuestName:        fmt.Sprintf("巴哈姆特的咆哮与超长笔记本测试任务 #%02d", i),
+			DifficultyLabel:  "PROUD",
+			Power:            23500 + i*50,
+			CurrentPlayers:   2,
+			MaxPlayers:       4,
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
+			LeaderName:       fmt.Sprintf("LaptopHostName_%02d", i),
+			RegionLabel:      "日本",
+			IsQuestMatch:     i%2 == 0,
+		})
+	}
+	app.SetLobbies(lobbies, len(lobbies))
+
+	assertInside := func(tester *ui.Tester, label string, w, h int, ctx string) ui.Rect {
+		t.Helper()
+		rect, ok := tester.Find(label)
+		if !ok {
+			t.Fatalf("%s: expected %q to render", ctx, label)
+		}
+		if rect.X < 0 || rect.X+rect.W > float32(w)+1 || rect.Y < 0 || rect.Y+rect.H > float32(h)+1 {
+			t.Fatalf("%s: %q clipped outside %dx%d viewport: rect=%+v", ctx, label, w, h, rect)
+		}
+		return rect
+	}
+
+	tester := ui.NewTester(app.View, 1280, 660)
+
+	// 1. 1080p@150% laptop viewport (1280x660) at FontSize 13, 15, and 17.
+	for _, fs := range []float64{13, 15, 17} {
+		ctx := fmt.Sprintf("laptop_1280x660_fs%.0f", fs)
+		app.SetFontSize(fs)
+		tester.SetSize(1280, 660)
+		tester.Frame()
+
+		if tester.HasText("GRANBLUE FANTASY: Relink") {
+			t.Fatalf("%s: expected eyebrow text to be hidden in compact laptop chrome", ctx)
+		}
+		titleRect := assertInside(tester, "联机大厅搜索器", 1280, 660, ctx)
+		refreshRect := assertInside(tester, "刷新 (F5)", 1280, 660, ctx)
+		if fs == 13 && math.Abs(float64(titleRect.Y-refreshRect.Y)) > 16 {
+			t.Fatalf("%s: expected single-row compact header, titleY=%.1f refreshY=%.1f", ctx, titleRect.Y, refreshRect.Y)
+		}
+
+		joinRect := assertInside(tester, "加入", 1280, 660, ctx)
+		assertInside(tester, "复制", 1280, 660, ctx)
+		prevRect := assertInside(tester, "上一页", 1280, 660, ctx)
+		assertInside(tester, "下一页", 1280, 660, ctx)
+
+		// Table area should occupy at least 50% of the 660px laptop height.
+		if tableH := prevRect.Y - (joinRect.Y - app.tableState.RowHeight); tableH < float32(660)*0.50 {
+			t.Fatalf("%s: expected table area >= 50%% of 660px, got %.1fpx (firstJoinY=%.1f, footerY=%.1f)", ctx, tableH, joinRect.Y, prevRect.Y)
+		}
+	}
+
+	// 2. Half-screen split laptop (580x380 @ 13px) and narrow large-font (900x500 @ 20px).
+	splitCases := []struct {
+		name string
+		w, h int
+		fs   float64
+	}{
+		{name: "split_580x380_fs13", w: 580, h: 380, fs: 13},
+		{name: "narrow_900x500_fs20", w: 900, h: 500, fs: 20},
+	}
+	for _, sc := range splitCases {
+		app.SetFontSize(sc.fs)
+		tester.SetSize(sc.w, sc.h)
+		tester.Frame()
+
+		for _, label := range []string{"刷新 (F5)", "设置", "收起筛选", "PROUD", "2/4", "加入", "复制", "上一页", "下一页"} {
+			assertInside(tester, label, sc.w, sc.h, sc.name)
+		}
+	}
+
+	// Verify interactive click + collapsible filter bar in 580x380.
+	app.SetFontSize(13)
+	tester.SetSize(580, 380)
+	tester.Frame()
+
+	joinBefore := assertInside(tester, "加入", 580, 380, "split_before_collapse")
+	if !tester.HasText("仅无密码") {
+		t.Fatalf("expected filter bar visible before collapsing")
+	}
+	if err := tester.Click("收起筛选"); err != nil {
+		t.Fatalf("click 收起筛选 failed: %v", err)
+	}
+	tester.Frame()
+	if tester.HasText("仅无密码") {
+		t.Fatalf("expected filter bar hidden after clicking 收起筛选")
+	}
+	if !tester.HasText("展开筛选") {
+		t.Fatalf("expected 展开筛选 toggle button after collapsing")
+	}
+	joinAfter := assertInside(tester, "加入", 580, 380, "split_after_collapse")
+	if joinAfter.Y >= joinBefore.Y {
+		t.Fatalf("expected table to move up after collapsing filters: before=%.1f after=%.1f", joinBefore.Y, joinAfter.Y)
+	}
+
+	// Clicking 复制 and 加入 still works cleanly in 580x380.
+	if err := tester.Click("复制"); err != nil {
+		t.Fatalf("click 复制 in 580x380 failed: %v", err)
+	}
+	if copied != "LAPTOP0000000000" {
+		t.Fatalf("copied = %q, want LAPTOP0000000000", copied)
+	}
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click 加入 in 580x380 failed: %v", err)
+	}
+	select {
+	case target := <-bridge.joinedTarget:
+		if target.SessionID != "LAPTOP0000000000" {
+			t.Fatalf("joined unexpected session in 580x380: %+v", target)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for join in 580x380")
+	}
+
+	// Expand filters back.
+	if err := tester.Click("展开筛选"); err != nil {
+		t.Fatalf("click 展开筛选 failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("仅无密码") {
+		t.Fatalf("expected filter bar restored after clicking 展开筛选")
+	}
+
+	// 3. Settings modal and password modal stay clipped/scrollable inside 580x380 @ FontSize 20.
+	tester.Advance(5 * time.Second)
+	app.SetFontSize(20)
+	tester.SetSize(580, 380)
+	tester.Frame()
+
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("click 设置 in 580x380@20px failed: %v", err)
+	}
+	tester.Frame()
+	assertInside(tester, "界面与悬浮窗设置", 580, 380, "settings_modal_580x380_fs20")
+	assertInside(tester, "关闭", 580, 380, "settings_modal_580x380_fs20")
+	if err := tester.Click("关闭"); err != nil {
+		t.Fatalf("click 关闭 in 580x380@20px failed: %v", err)
+	}
+	tester.Frame()
+	if app.settingsOpen || tester.HasText("界面与悬浮窗设置") {
+		t.Fatalf("expected settings modal to close cleanly")
+	}
+
+	pwLobby := lobbies[0]
+	pwLobby.HasPassword = true
+	pwLobby.SetPassword("1234")
+	app.onlyNoPassword = false
+	app.filtersCollapsed = false
+	app.SetLobbies([]playfab.Lobby{pwLobby}, 1)
+	tester.SetSize(900, 500)
+	tester.Frame()
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click 加入 on password lobby in 900x500@20px failed: %v", err)
+	}
+	tester.SetSize(580, 380)
+	tester.Frame()
+	assertInside(tester, "房间密码验证", 580, 380, "password_modal_580x380_fs20")
+	assertInside(tester, "验证并加入", 580, 380, "password_modal_580x380_fs20")
+	assertInside(tester, "取消", 580, 380, "password_modal_580x380_fs20")
+	if err := tester.Click("取消"); err != nil {
+		t.Fatalf("click 取消 in password modal failed: %v", err)
+	}
+	tester.Frame()
+	if app.pwModalOpen {
+		t.Fatalf("expected password modal to close cleanly")
+	}
+	app.onlyNoPassword = true
+	app.SetLobbies(lobbies, len(lobbies))
+
+	// 4. Live resize clears stale manual column widths so actions stay visible without clipping.
+	app.SetFontSize(13)
+	tester.SetSize(1260, 760)
+	tester.Frame()
+	app.tableState.Columns.Widths = map[string]float32{"leader": 320}
+	tester.SetSize(620, 420)
+	tester.Frame()
+	if app.tableState.Columns.Widths != nil {
+		t.Fatalf("expected manual column widths to reset on window resize, got %+v", app.tableState.Columns.Widths)
+	}
+	assertInside(tester, "加入", 620, 420, "resize_after_manual_col_width")
+	assertInside(tester, "复制", 620, 420, "resize_after_manual_col_width")
+}
