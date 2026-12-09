@@ -94,7 +94,7 @@ struct GameRichPresenceJoinRequested_t {
 using JoinCallbackFn = void(__fastcall*)(void*, const GameRichPresenceJoinRequested_t*);
 
 constexpr uint32_t kJoinCallbackID = 0x151;
-constexpr const char* kBridgeBuild = "2026-12-09.2";
+constexpr const char* kBridgeBuild = "2026-12-09.3";
 constexpr uint16_t kBridgePort = 28810;
 constexpr DWORD kErrDeviceNotConnected = 1167;
 constexpr ULONGLONG kPartySampleIntervalMs = 1000;
@@ -564,7 +564,8 @@ struct PFEntityKey {
 static_assert(sizeof(PFEntityKey) == 16, "PFEntityKey ABI size mismatch");
 
 struct PeerIdentity {
-    std::string name;
+    std::string inGameName;
+    std::string name;      // platform username (member_platform_user_name / LobbyPlayFab +0x40)
     std::string platform;
     ULONGLONG updatedMs = 0;
 };
@@ -574,6 +575,163 @@ bool g_peerMetaLockInit = false;
 constexpr size_t kMaxPeerMetaEntries = 256;
 std::unordered_map<std::string, PeerIdentity> g_peerMetaByEntityId;
 std::string g_lastIdContainer;
+std::string g_lastLeaderName;
+
+constexpr uintptr_t kMinUserPtr = 0x10000ULL;
+constexpr uintptr_t kMaxUserPtr = 0x00007FFFFFFFFFFFULL;
+constexpr uint32_t kCharaSentinelID = 0x887AE0B0u;
+
+inline bool IsValidUserPtr(uintptr_t addr) {
+    return addr >= kMinUserPtr && addr <= kMaxUserPtr;
+}
+
+// Kernel-safe in-process memory read (no MSVC SEH needed under MinGW g++).
+// Used ONLY in 1 Hz CollectPartySnapshotJson when /party is actively polled.
+bool SafeCopyMem(uintptr_t addr, void* dst, size_t size) {
+    if (!dst || size == 0 || !IsValidUserPtr(addr)) {
+        return false;
+    }
+    uintptr_t end = addr + size;
+    if (end < addr || end > kMaxUserPtr) {
+        return false;
+    }
+    SIZE_T nRead = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), dst, size, &nRead) != 0 &&
+           nRead == size;
+}
+
+bool SafeReadU64(uintptr_t addr, uint64_t& out) {
+    return SafeCopyMem(addr, &out, sizeof(out));
+}
+
+bool SafeReadU32(uintptr_t addr, uint32_t& out) {
+    return SafeCopyMem(addr, &out, sizeof(out));
+}
+
+// Validates UTF-8, rejects control chars & invalid sequences, trims ASCII spaces, allows 1..128 bytes.
+std::string CleanGameNickname(const uint8_t* raw, size_t maxLen) {
+    if (!raw || maxLen == 0) {
+        return {};
+    }
+    size_t len = 0;
+    while (len < maxLen && raw[len] != 0) {
+        ++len;
+    }
+    size_t start = 0;
+    while (start < len && std::isspace(static_cast<unsigned char>(raw[start]))) {
+        ++start;
+    }
+    while (len > start && std::isspace(static_cast<unsigned char>(raw[len - 1]))) {
+        --len;
+    }
+    size_t trimmedLen = len - start;
+    if (trimmedLen == 0 || trimmedLen > 128) {
+        return {};
+    }
+    const uint8_t* p = raw + start;
+    size_t i = 0;
+    while (i < trimmedLen) {
+        uint8_t b0 = p[i];
+        uint32_t cp = 0;
+        size_t seqLen = 0;
+        if (b0 < 0x80) {
+            cp = b0;
+            seqLen = 1;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF) {
+            if (i + 1 >= trimmedLen) return {};
+            uint8_t b1 = p[i + 1];
+            if ((b1 & 0xC0) != 0x80) return {};
+            cp = (static_cast<uint32_t>(b0 & 0x1F) << 6) | static_cast<uint32_t>(b1 & 0x3F);
+            seqLen = 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
+            if (i + 2 >= trimmedLen) return {};
+            uint8_t b1 = p[i + 1];
+            uint8_t b2 = p[i + 2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return {};
+            if (b0 == 0xE0 && b1 < 0xA0) return {};
+            if (b0 == 0xED && b1 >= 0xA0) return {};  // UTF-16 surrogates
+            cp = (static_cast<uint32_t>(b0 & 0x0F) << 12) |
+                 (static_cast<uint32_t>(b1 & 0x3F) << 6) |
+                 static_cast<uint32_t>(b2 & 0x3F);
+            seqLen = 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
+            if (i + 3 >= trimmedLen) return {};
+            uint8_t b1 = p[i + 1];
+            uint8_t b2 = p[i + 2];
+            uint8_t b3 = p[i + 3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return {};
+            if (b0 == 0xF0 && b1 < 0x90) return {};
+            if (b0 == 0xF4 && b1 >= 0x90) return {};
+            cp = (static_cast<uint32_t>(b0 & 0x07) << 18) |
+                 (static_cast<uint32_t>(b1 & 0x3F) << 12) |
+                 (static_cast<uint32_t>(b2 & 0x3F) << 6) |
+                 static_cast<uint32_t>(b3 & 0x3F);
+            seqLen = 4;
+        } else {
+            return {};
+        }
+        if (cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp == 0xFFFD || cp > 0x10FFFF) {
+            return {};
+        }
+        i += seqLen;
+    }
+    return std::string(reinterpret_cast<const char*>(p), trimmedLen);
+}
+
+// Reads a 32-byte MSVC x64 std::string using kernel-safe SafeCopyMem.
+std::string SafeReadMsvcString(const uint8_t* raw32) {
+    if (!raw32) {
+        return {};
+    }
+    uint64_t sz = 0;
+    uint64_t cap = 0;
+    std::memcpy(&sz, raw32 + 0x10, sizeof(sz));
+    std::memcpy(&cap, raw32 + 0x18, sizeof(cap));
+    if (sz == 0 || sz > 128 || cap < sz || cap > 4096) {
+        return {};
+    }
+    if (cap >= 0x10) {
+        uintptr_t ptr = 0;
+        std::memcpy(&ptr, raw32, sizeof(ptr));
+        uint8_t buf[128];
+        if (!SafeCopyMem(ptr, buf, static_cast<size_t>(sz))) {
+            return {};
+        }
+        return CleanGameNickname(buf, static_cast<size_t>(sz));
+    }
+    return CleanGameNickname(raw32, static_cast<size_t>(sz));
+}
+
+// Verified against IDA 0x140AF0030: 0=Windows, 1=Steam, 2=PS4, 3=PS5, 5=Switch 2.
+const char* PlatformLabelFromId(int32_t id) {
+    switch (id) {
+        case 0: return "Windows";
+        case 1: return "Steam";
+        case 2: return "PS4";
+        case 3: return "PS5";
+        case 5: return "Switch 2";
+        default: return "";
+    }
+}
+
+std::string NormalizePlatformLabel(const std::string& raw) {
+    if (raw.empty()) {
+        return {};
+    }
+    std::string lower;
+    lower.reserve(raw.size());
+    for (unsigned char ch : raw) {
+        if (!std::isspace(ch)) {
+            lower.push_back(static_cast<char>(std::tolower(ch)));
+        }
+    }
+    if (lower == "0" || lower == "windows") return "Windows";
+    if (lower == "1" || lower == "steam") return "Steam";
+    if (lower == "2" || lower == "ps4" || lower == "playstation4") return "PS4";
+    if (lower == "3" || lower == "ps5" || lower == "playstation5") return "PS5";
+    if (lower == "5" || lower == "switch" || lower == "switch2" || lower == "ns2") return "Switch 2";
+    return raw;
+}
 
 std::string NormalizeEntityId(const std::string& raw) {
     if (raw.empty()) {
@@ -614,16 +772,16 @@ bool ExtractEntityIdFromMember(const void* member, std::string& outId) {
     return true;
 }
 
-// Persistent session-wide entityId -> {name, platform} cache (never wiped on PartyCleanup/lobby switch).
-void RecordPeerMetaField(const std::string& entityId, bool isName, const std::string& value, ULONGLONG now) {
-    if (!g_peerMetaLockInit || entityId.empty()) {
-        return;
-    }
-    std::string normKey = NormalizeEntityId(entityId);
+// Upsert helper (caller must hold g_peerMetaLock). Never overwrites a non-empty field with "".
+void UpsertPeerIdentityLocked(
+    const std::string& normKey,
+    const std::string& inGameName,
+    const std::string& platformName,
+    const std::string& platform,
+    ULONGLONG now) {
     if (normKey.empty()) {
         return;
     }
-    EnterCriticalSection(&g_peerMetaLock);
     auto it = g_peerMetaByEntityId.find(normKey);
     if (it == g_peerMetaByEntityId.end()) {
         if (g_peerMetaByEntityId.size() >= kMaxPeerMetaEntries) {
@@ -639,16 +797,33 @@ void RecordPeerMetaField(const std::string& entityId, bool isName, const std::st
         }
         it = g_peerMetaByEntityId.emplace(normKey, PeerIdentity{}).first;
     }
-    if (isName) {
-        if (!value.empty() || it->second.name.empty()) {
-            it->second.name = value;
-        }
-    } else {
-        if (!value.empty() || it->second.platform.empty()) {
-            it->second.platform = value;
-        }
+    if (!inGameName.empty()) {
+        it->second.inGameName = inGameName;
+    }
+    if (!platformName.empty()) {
+        it->second.name = platformName;
+    }
+    if (!platform.empty()) {
+        it->second.platform = NormalizePlatformLabel(platform);
     }
     it->second.updatedMs = now;
+}
+
+// Persistent session-wide entityId -> {inGameName, name, platform} cache (never wiped on PartyCleanup/lobby switch).
+void RecordPeerMetaField(const std::string& entityId, bool isName, const std::string& value, ULONGLONG now) {
+    if (!g_peerMetaLockInit || entityId.empty() || value.empty()) {
+        return;
+    }
+    std::string normKey = NormalizeEntityId(entityId);
+    if (normKey.empty()) {
+        return;
+    }
+    EnterCriticalSection(&g_peerMetaLock);
+    if (isName) {
+        UpsertPeerIdentityLocked(normKey, {}, value, {}, now);
+    } else {
+        UpsertPeerIdentityLocked(normKey, {}, {}, value, now);
+    }
     LeaveCriticalSection(&g_peerMetaLock);
 }
 
@@ -669,19 +844,36 @@ void RecordIdContainer(const std::string& idContainer) {
     LeaveCriticalSection(&g_peerMetaLock);
 }
 
+void RecordLeaderName(const std::string& leaderName) {
+    if (!g_peerMetaLockInit || leaderName.empty()) {
+        return;
+    }
+    EnterCriticalSection(&g_peerMetaLock);
+    g_lastLeaderName = leaderName;
+    LeaveCriticalSection(&g_peerMetaLock);
+}
+
 void ClearIdContainer() {
     if (!g_peerMetaLockInit) {
         return;
     }
     EnterCriticalSection(&g_peerMetaLock);
     g_lastIdContainer.clear();
+    g_lastLeaderName.clear();
     LeaveCriticalSection(&g_peerMetaLock);
 }
 
+struct IdContainerSlot {
+    int slot = -1;
+    std::string entityId;
+    std::string normId;
+    int joinOrder = 0;
+};
+
 // Parses lobby property "id_container" ("<total> 0:<eid0>:<flag0> 1:<eid1>:<flag1> ...")
-// and extracts active slot entity IDs where <eid> is non-empty and <flag> != 0.
-std::vector<std::string> ParseIdContainerEntityIds(const std::string& raw) {
-    std::vector<std::string> result;
+// and extracts active slots where <eid> is non-empty and <flag> != 0.
+std::vector<IdContainerSlot> ParseIdContainerSlots(const std::string& raw) {
+    std::vector<IdContainerSlot> result;
     size_t pos = 0;
     while (pos < raw.size()) {
         while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) {
@@ -694,8 +886,7 @@ std::vector<std::string> ParseIdContainerEntityIds(const std::string& raw) {
         while (end < raw.size() && !std::isspace(static_cast<unsigned char>(raw[end]))) {
             ++end;
         }
-        size_t len = end - pos;
-        std::string tok = raw.substr(pos, len);
+        std::string tok = raw.substr(pos, end - pos);
         pos = end;
 
         size_t c1 = tok.find(':');
@@ -706,6 +897,7 @@ std::vector<std::string> ParseIdContainerEntityIds(const std::string& raw) {
         if (c2 == std::string::npos) {
             continue;
         }
+        std::string slotStr = tok.substr(0, c1);
         std::string eid = tok.substr(c1 + 1, c2 - c1 - 1);
         std::string flagStr = tok.substr(c2 + 1);
         if (eid.empty() || eid.size() > 64 || flagStr.empty()) {
@@ -730,10 +922,57 @@ std::vector<std::string> ParseIdContainerEntityIds(const std::string& raw) {
         if (!validEid || allZero) {
             continue;
         }
-        result.push_back(eid);
+        int slotIdx = -1;
+        if (!slotStr.empty()) {
+            char* slotEnd = nullptr;
+            long sVal = std::strtol(slotStr.c_str(), &slotEnd, 10);
+            if (slotEnd != slotStr.c_str() && sVal >= 0 && sVal <= 7) {
+                slotIdx = static_cast<int>(sVal);
+            }
+        }
+        IdContainerSlot entry{};
+        entry.slot = slotIdx;
+        entry.entityId = eid;
+        entry.normId = NormalizeEntityId(eid);
+        entry.joinOrder = static_cast<int>(flagVal);
+        if (!entry.normId.empty()) {
+            result.push_back(entry);
+        }
     }
     return result;
 }
+
+// --- Deterministic player in-game nickname & LobbyPlayFab member targets -----
+struct PlayerNameTargets {
+    bool hasLobby = false;
+    uintptr_t ppLobbyMgr = 0;
+    uint32_t lobbyVecBegin = 0x180;
+    uint32_t lobbyVecEnd = 0x188;
+    uint32_t lobbyMemberStride = 0x60;
+    uint32_t lobbySlotOff = 0x28;
+
+    bool hasSaveRoot = false;
+    uintptr_t ppSaveRoot = 0;
+    uint32_t onlineTableOff = 0xDC0;
+    uint32_t activeTableOff = 0xD40;
+    uint32_t charaNameOff = 0x34F8;
+    uint32_t charaSlotOff = 0x3524;
+    uint32_t charaIDOff = 0x3528;
+
+    bool hasLocalProfile = false;
+    uintptr_t ppLocalProfile = 0;
+    uint32_t localNameOff = 0x434;
+
+    bool hasSBA = false;
+    uintptr_t pSbaSlotHandles = 0;
+    uintptr_t ppEntityTable = 0;
+};
+
+PlayerNameTargets g_nameTargets{};
+std::atomic<bool> g_playerNameTargetsAttempted{false};
+std::atomic<bool> g_playerNameTargetsReady{false};
+
+void ResolvePlayerNameTargets();
 
 // --- Lobby / room departure probe ------------------------------------------
 // Read-only telemetry for the "room fills up -> 准备出发 -> nothing happens" hang.
@@ -897,11 +1136,21 @@ int32_t __fastcall HookedGetLobbyProperty(void* lobby, const char* key, const ch
     ULONGLONG now = GetTickCount64();
     bool probeOn = IsProbeActive(now);
 
-    if (hr >= 0 && key && key[0] == 'i' && std::strcmp(key, "id_container") == 0 &&
-        value && *value) {
-        std::string idContainerStr;
-        if (SafeReadCString(*value, 512, idContainerStr, false) && !idContainerStr.empty()) {
-            RecordIdContainer(idContainerStr);
+    if (hr >= 0 && key && value && *value) {
+        if (key[0] == 'i' && std::strcmp(key, "id_container") == 0) {
+            std::string idContainerStr;
+            if (SafeReadCString(*value, 512, idContainerStr, false) && !idContainerStr.empty()) {
+                RecordIdContainer(idContainerStr);
+            }
+        } else if (key[0] == 'l' && std::strcmp(key, "leader_name") == 0) {
+            std::string leaderRaw;
+            if (SafeReadCString(*value, 128, leaderRaw, false)) {
+                std::string cleaned = CleanGameNickname(
+                    reinterpret_cast<const uint8_t*>(leaderRaw.data()), leaderRaw.size());
+                if (!cleaned.empty()) {
+                    RecordLeaderName(cleaned);
+                }
+            }
         }
     }
     if (!probeOn) {
@@ -2989,6 +3238,461 @@ std::string BuildSimplePartyJson(bool hooked, const char* connState) {
     return std::string(buf);
 }
 
+// Resolves the 8 deterministic player-nickname AOBs once on WorkerThreadProc (ZERO per-frame work).
+// Verified unique (n=1) matches in granblue_fantasy_relink.exe .text (ported from GBFR-PE-Patch-Tool).
+void ResolvePlayerNameTargets() {
+    if (g_playerNameTargetsAttempted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (!base) {
+        return;
+    }
+    const IMAGE_SECTION_HEADER* textSec = FindPESection(base, ".text");
+    if (!textSec) {
+        return;
+    }
+    const uint8_t* textPtr = reinterpret_cast<const uint8_t*>(base + textSec->VirtualAddress);
+    size_t textSize = textSec->Misc.VirtualSize;
+
+    PlayerNameTargets t{};
+
+    // 1. aobLobbyMgrPtr (66 bytes, disp at +40, insn at +37 len 7)
+    static const uint8_t kLobbyMgrBytes[] = {
+        0x8B, 0x41, 0x04, 0xBE, 0xFF, 0xFF, 0xFF, 0xFF, 0x83, 0xF8, 0x03, 0x0F,
+        0x85, 0x00, 0x00, 0x00, 0x00, 0x48, 0x89, 0xCF, 0x48, 0x8B, 0x81, 0x80,
+        0x04, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x00, 0x80, 0x38, 0x00, 0x74,
+        0x00, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x40, 0x18,
+        0x48, 0x85, 0xC0, 0x74, 0x00, 0x48, 0x8B, 0x48, 0x68, 0x48, 0x8B, 0x01,
+        0xFF, 0x90, 0x10, 0x01, 0x00, 0x00
+    };
+    static const char kLobbyMgrMask[] =
+        "xxxxxxxxxxxxx????xxxxxxxxxxxxxx?xxxx?xxx????xxxxxxxx?xxxxxxxxxxxxx";
+    static_assert(sizeof(kLobbyMgrBytes) == sizeof(kLobbyMgrMask) - 1, "kLobbyMgr mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kLobbyMgrBytes, kLobbyMgrMask, sizeof(kLobbyMgrBytes))) {
+        uintptr_t addr = ResolveRip(m + 37, 3, 7, textPtr, textSize);
+        if (addr) {
+            t.ppLobbyMgr = addr;
+            t.hasLobby = true;
+        }
+    }
+
+    // 2. aobLobbyOwnerSlotFn (52 bytes: vecBegin@+3, vecEnd@+10, stride@+41, slotOff@+50)
+    static const uint8_t kLobbyOwnerSlotBytes[] = {
+        0x48, 0x8B, 0x91, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x89, 0x00, 0x00,
+        0x00, 0x00, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x48, 0x39, 0xCA, 0x74, 0x17,
+        0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x7A, 0x02, 0x00,
+        0x75, 0x0A, 0x48, 0x83, 0xC2, 0x00, 0x48, 0x39, 0xCA, 0x75, 0xF1, 0xC3,
+        0x8B, 0x42, 0x00, 0xC3
+    };
+    static const char kLobbyOwnerSlotMask[] =
+        "xxx??xxxxx??xxxxxxxxxxxxxxxxxxxxxxxxxxxxx?xxxxxxxx?x";
+    static_assert(sizeof(kLobbyOwnerSlotBytes) == sizeof(kLobbyOwnerSlotMask) - 1, "kLobbyOwnerSlot mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kLobbyOwnerSlotBytes, kLobbyOwnerSlotMask, sizeof(kLobbyOwnerSlotBytes))) {
+        uint32_t vecBegin = 0, vecEnd = 0;
+        std::memcpy(&vecBegin, m + 3, sizeof(vecBegin));
+        std::memcpy(&vecEnd, m + 10, sizeof(vecEnd));
+        uint32_t stride = m[41];
+        uint32_t slotOff = m[50];
+        if (vecEnd > vecBegin && stride >= 0x60 && slotOff >= 0x20 && slotOff < stride) {
+            t.lobbyVecBegin = vecBegin;
+            t.lobbyVecEnd = vecEnd;
+            t.lobbyMemberStride = stride;
+            t.lobbySlotOff = slotOff;
+        }
+    }
+
+    // 3. aobSaveRootPtr (32 bytes, disp at +3)
+    static const uint8_t kSaveRootPtrBytes[] = {
+        0x48, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x64,
+        0xE8, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00,
+        0x8B, 0x94, 0x24, 0x18, 0x03, 0x00, 0x00, 0xE8
+    };
+    static const char kSaveRootPtrMask[] =
+        "xxx????xxxxxx????xxx????xxxxxxxx";
+    static_assert(sizeof(kSaveRootPtrBytes) == sizeof(kSaveRootPtrMask) - 1, "kSaveRootPtr mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kSaveRootPtrBytes, kSaveRootPtrMask, sizeof(kSaveRootPtrBytes))) {
+        uintptr_t addr = ResolveRip(m, 3, 7, textPtr, textSize);
+        if (addr) {
+            t.ppSaveRoot = addr;
+            t.hasSaveRoot = true;
+        }
+    }
+
+    // 4. aobSaveRootTables (54 bytes: onlineTableOff@+3, activeTableOff@+50)
+    static const uint8_t kSaveRootTablesBytes[] = {
+        0x49, 0x8D, 0xB5, 0x00, 0x00, 0x00, 0x00, 0x49, 0x83, 0xBD, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x75, 0x25, 0x49, 0x83, 0xBD, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x75, 0x1B, 0x49, 0x83, 0xBD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x75,
+        0x11, 0x49, 0x83, 0xBD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x75, 0x07, 0x49,
+        0x8D, 0xB5, 0x00, 0x00, 0x00, 0x00
+    };
+    static const char kSaveRootTablesMask[] =
+        "xxx??xxxxx??xxxxxxxx??xxxxxxxx??xxxxxxxx??xxxxxxxx??xx";
+    static_assert(sizeof(kSaveRootTablesBytes) == sizeof(kSaveRootTablesMask) - 1, "kSaveRootTables mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kSaveRootTablesBytes, kSaveRootTablesMask, sizeof(kSaveRootTablesBytes))) {
+        uint32_t onlineOff = 0, activeOff = 0;
+        std::memcpy(&onlineOff, m + 3, sizeof(onlineOff));
+        std::memcpy(&activeOff, m + 50, sizeof(activeOff));
+        if (onlineOff > 0 && activeOff > 0) {
+            t.onlineTableOff = onlineOff;
+            t.activeTableOff = activeOff;
+        }
+    }
+
+    // 5. aobDeserializeProfile (49 bytes: charaNameOff@+16, charaSlotOff@+33, charaIDOff@+45)
+    static const uint8_t kDeserializeProfileBytes[] = {
+        0x48, 0x89, 0xD6, 0x48, 0x89, 0xCF, 0x48, 0x8D, 0x91, 0xDA, 0x02, 0x00,
+        0x00, 0x48, 0x8D, 0x8E, 0x00, 0x00, 0x00, 0x00, 0xE8, 0x00, 0x00, 0x00,
+        0x00, 0x8B, 0x87, 0xB4, 0x02, 0x00, 0x00, 0x89, 0x86, 0x00, 0x00, 0x00,
+        0x00, 0x8B, 0x87, 0xB8, 0x02, 0x00, 0x00, 0x89, 0x86, 0x00, 0x00, 0x00,
+        0x00
+    };
+    static const char kDeserializeProfileMask[] =
+        "xxxxxxxxxxxxxxxx??xxx????xxxxxxxx??xxxxxxxxxx??xx";
+    static_assert(sizeof(kDeserializeProfileBytes) == sizeof(kDeserializeProfileMask) - 1, "kDeserializeProfile mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kDeserializeProfileBytes, kDeserializeProfileMask, sizeof(kDeserializeProfileBytes))) {
+        uint32_t nameOff = 0, slotOff = 0, idOff = 0;
+        std::memcpy(&nameOff, m + 16, sizeof(nameOff));
+        std::memcpy(&slotOff, m + 33, sizeof(slotOff));
+        std::memcpy(&idOff, m + 45, sizeof(idOff));
+        if (nameOff > 0 && slotOff > nameOff && idOff > slotOff) {
+            t.charaNameOff = nameOff;
+            t.charaSlotOff = slotOff;
+            t.charaIDOff = idOff;
+        }
+    }
+
+    // 6. aobLocalProfilePtr (18 bytes, disp at +3)
+    static const uint8_t kLocalProfilePtrBytes[] = {
+        0x48, 0x8B, 0x0D, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x55, 0xD8, 0x41,
+        0xB8, 0xF8, 0x2F, 0x27, 0x13, 0xE8
+    };
+    static const char kLocalProfilePtrMask[] =
+        "xxx????xxxxxxxxxxx";
+    static_assert(sizeof(kLocalProfilePtrBytes) == sizeof(kLocalProfilePtrMask) - 1, "kLocalProfilePtr mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kLocalProfilePtrBytes, kLocalProfilePtrMask, sizeof(kLocalProfilePtrBytes))) {
+        uintptr_t addr = ResolveRip(m, 3, 7, textPtr, textSize);
+        if (addr) {
+            t.ppLocalProfile = addr;
+            t.hasLocalProfile = true;
+        }
+    }
+
+    // 7. aobLocalNameCase (30 bytes: rel32 at +9 -> 48 81 C6 <u32 localNameOff>)
+    static const uint8_t kLocalNameCaseBytes[] = {
+        0x41, 0x81, 0xF8, 0xF8, 0x2F, 0x27, 0x13, 0x0F, 0x84, 0x00, 0x00, 0x00,
+        0x00, 0x41, 0x81, 0xF8, 0x20, 0xE9, 0x68, 0x15, 0x0F, 0x85, 0x00, 0x00,
+        0x00, 0x00, 0x31, 0xC0, 0x80, 0x7E
+    };
+    static const char kLocalNameCaseMask[] =
+        "xxxxxxxxx????xxxxxxxxx????xxxx";
+    static_assert(sizeof(kLocalNameCaseBytes) == sizeof(kLocalNameCaseMask) - 1, "kLocalNameCase mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kLocalNameCaseBytes, kLocalNameCaseMask, sizeof(kLocalNameCaseBytes))) {
+        int32_t rel = 0;
+        std::memcpy(&rel, m + 9, sizeof(rel));
+        intptr_t targetOff = (m - textPtr) + 13 + static_cast<intptr_t>(rel);
+        if (targetOff >= 0 && static_cast<size_t>(targetOff) + 7 <= textSize) {
+            const uint8_t* target = textPtr + targetOff;
+            if (target[0] == 0x48 && target[1] == 0x81 && target[2] == 0xC6) {
+                uint32_t localOff = 0;
+                std::memcpy(&localOff, target + 3, sizeof(localOff));
+                if (localOff > 0 && localOff < 0x10000) {
+                    t.localNameOff = localOff;
+                }
+            }
+        }
+    }
+
+    // 8. aobSBASlotHandles (41 bytes: sbaSlotHandles@+8(disp+10,len6), entityTable@+18(disp+21,len7))
+    static const uint8_t kSBASlotHandlesBytes[] = {
+        0xC7, 0x44, 0x24, 0x24, 0xFF, 0xFF, 0xFF, 0xFF, 0x8B, 0x05, 0x00, 0x00,
+        0x00, 0x00, 0x85, 0xC0, 0x74, 0x00, 0x48, 0x8B, 0x15, 0x00, 0x00, 0x00,
+        0x00, 0x4C, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x0D, 0x00,
+        0x00, 0x00, 0x00, 0xFF, 0xC8
+    };
+    static const char kSBASlotHandlesMask[] =
+        "xxxxxxxxxx????xxx?xxx????xxx????xxx????xx";
+    static_assert(sizeof(kSBASlotHandlesBytes) == sizeof(kSBASlotHandlesMask) - 1, "kSBASlotHandles mask mismatch");
+    if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kSBASlotHandlesBytes, kSBASlotHandlesMask, sizeof(kSBASlotHandlesBytes))) {
+        uintptr_t sbaAddr = ResolveRip(m + 8, 2, 6, textPtr, textSize);
+        uintptr_t entAddr = ResolveRip(m + 18, 3, 7, textPtr, textSize);
+        if (sbaAddr && entAddr) {
+            t.pSbaSlotHandles = sbaAddr;
+            t.ppEntityTable = entAddr;
+            t.hasSBA = true;
+        }
+    }
+
+    g_nameTargets = t;
+    g_playerNameTargetsReady.store(true, std::memory_order_release);
+}
+
+struct MemLobbyMember {
+    std::string entityId;
+    std::string normId;
+    int slot = -1;
+    int joinSeq = 0;
+    std::string platform;
+    std::string platformName;
+    bool isLocal = false;
+    bool isOwner = false;
+};
+
+struct DeterministicNamesSnapshot {
+    std::vector<MemLobbyMember> lobbyMembers;
+    std::string slotInGame[4];
+    std::string localInGameName;
+};
+
+bool IsValidCharaEntry(int32_t slot, uint32_t charaID, uint32_t recordMode, bool snapReadable, uint32_t snapIsOnline) {
+    if (slot < 0 || slot > 3) {
+        return false;
+    }
+    if (charaID == 0 || charaID == kCharaSentinelID) {
+        return false;
+    }
+    if (recordMode == 5) {
+        return false;
+    }
+    if (snapReadable && snapIsOnline == 0 && recordMode != 4) {
+        return false;
+    }
+    return true;
+}
+
+void ReadLobbyPlayFabMembersSafe(const PlayerNameTargets& t, std::vector<MemLobbyMember>& outMembers) {
+    uintptr_t lobbyObj = 0;
+    uintptr_t ppMgr = g_ppPlayFabMgr ? reinterpret_cast<uintptr_t>(g_ppPlayFabMgr)
+                                     : (t.hasLobby ? t.ppLobbyMgr : 0);
+    if (ppMgr) {
+        uint64_t g = 0, p1 = 0, lp = 0;
+        if (SafeReadU64(ppMgr, g) && IsValidUserPtr(static_cast<uintptr_t>(g)) &&
+            SafeReadU64(static_cast<uintptr_t>(g) + 0x18, p1) && IsValidUserPtr(static_cast<uintptr_t>(p1)) &&
+            SafeReadU64(static_cast<uintptr_t>(p1) + 0x68, lp) && IsValidUserPtr(static_cast<uintptr_t>(lp))) {
+            lobbyObj = static_cast<uintptr_t>(lp);
+        }
+    }
+    if (!lobbyObj && t.hasLobby && t.ppLobbyMgr && t.ppLobbyMgr != ppMgr) {
+        uint64_t g = 0, p1 = 0, lp = 0;
+        if (SafeReadU64(t.ppLobbyMgr, g) && IsValidUserPtr(static_cast<uintptr_t>(g)) &&
+            SafeReadU64(static_cast<uintptr_t>(g) + 0x18, p1) && IsValidUserPtr(static_cast<uintptr_t>(p1)) &&
+            SafeReadU64(static_cast<uintptr_t>(p1) + 0x68, lp) && IsValidUserPtr(static_cast<uintptr_t>(lp))) {
+            lobbyObj = static_cast<uintptr_t>(lp);
+        }
+    }
+    if (!lobbyObj) {
+        uintptr_t diagLobby = g_diagLobbyObj.load(std::memory_order_acquire);
+        if (IsValidUserPtr(diagLobby)) {
+            lobbyObj = diagLobby;
+        }
+    }
+    if (!lobbyObj) {
+        return;
+    }
+
+    uint64_t begin = 0, end = 0;
+    uint32_t stride = t.lobbyMemberStride;
+    if (!SafeReadU64(lobbyObj + t.lobbyVecBegin, begin) ||
+        !SafeReadU64(lobbyObj + t.lobbyVecEnd, end) ||
+        !IsValidUserPtr(static_cast<uintptr_t>(begin)) || end <= begin || stride < 0x60) {
+        return;
+    }
+    uint64_t span = end - begin;
+    if (span % stride != 0) {
+        return;
+    }
+    uint64_t count = span / stride;
+    if (count == 0 || count > 16) {
+        return;
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(span));
+    if (!SafeCopyMem(static_cast<uintptr_t>(begin), raw.data(), raw.size())) {
+        return;
+    }
+    uint32_t slotOff = t.lobbySlotOff;
+    if (slotOff < 0x28 || slotOff + 4 > stride) {
+        slotOff = 0x28;
+    }
+    outMembers.reserve(static_cast<size_t>(count));
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint8_t* elem = raw.data() + static_cast<size_t>(i * stride);
+        std::string eidRaw = SafeReadMsvcString(elem + 0x08);
+        std::string normId = NormalizeEntityId(eidRaw);
+        if (normId.empty()) {
+            continue;
+        }
+        int32_t slotVal = -1;
+        std::memcpy(&slotVal, elem + slotOff, sizeof(slotVal));
+        if (slotVal < 0 || slotVal > 7) {
+            slotVal = -1;
+        }
+        int32_t joinSeq = 0;
+        std::memcpy(&joinSeq, elem + 0x2C, sizeof(joinSeq));
+        int32_t platformId = -1;
+        std::memcpy(&platformId, elem + 0x30, sizeof(platformId));
+        uint64_t accountNum = 0;
+        std::memcpy(&accountNum, elem + 0x38, sizeof(accountNum));
+        std::string platformName = SafeReadMsvcString(elem + 0x40);
+        std::string platform = PlatformLabelFromId(platformId);
+        if (platformId == 0 && accountNum == 0 && platformName.empty()) {
+            platform.clear();
+        }
+        MemLobbyMember m{};
+        m.entityId = eidRaw;
+        m.normId = normId;
+        m.slot = slotVal;
+        m.joinSeq = joinSeq;
+        m.platform = platform;
+        m.platformName = platformName;
+        m.isLocal = (elem[0x01] != 0);
+        m.isOwner = (elem[0x02] != 0);
+        outMembers.push_back(m);
+    }
+}
+
+void ReadDeterministicGameNames(DeterministicNamesSnapshot& out) {
+    if (!g_playerNameTargetsReady.load(std::memory_order_acquire)) {
+        return;
+    }
+    const PlayerNameTargets& t = g_nameTargets;
+
+    // a. LobbyPlayFab member vector
+    ReadLobbyPlayFabMembersSafe(t, out.lobbyMembers);
+
+    // b. Local player's in-game name from LocalProfile
+    if (t.hasLocalProfile && t.ppLocalProfile) {
+        uint64_t localProf = 0;
+        if (SafeReadU64(t.ppLocalProfile, localProf) && IsValidUserPtr(static_cast<uintptr_t>(localProf))) {
+            uint8_t nameBuf[64]{};
+            if (SafeCopyMem(static_cast<uintptr_t>(localProf) + t.localNameOff, nameBuf, sizeof(nameBuf))) {
+                out.localInGameName = CleanGameNickname(nameBuf, sizeof(nameBuf));
+            }
+        }
+    }
+
+    // c. 4-slot in-game names from SaveRoot (onlineTableOff first, then activeTableOff)
+    if (t.hasSaveRoot && t.ppSaveRoot) {
+        uint64_t saveRoot = 0;
+        if (SafeReadU64(t.ppSaveRoot, saveRoot) && IsValidUserPtr(static_cast<uintptr_t>(saveRoot))) {
+            const uint32_t tables[2] = {t.onlineTableOff, t.activeTableOff};
+            uint32_t headSize = (t.charaIDOff >= t.charaNameOff) ? ((t.charaIDOff - t.charaNameOff) + 4) : 0;
+            if (headSize >= 0x34 && headSize <= 0x200) {
+                uint32_t slotRel = t.charaSlotOff - t.charaNameOff;
+                uint32_t idRel = t.charaIDOff - t.charaNameOff;
+                uint8_t headBuf[0x200];
+                for (int ti = 0; ti < 2; ++ti) {
+                    for (int i = 0; i < 4; ++i) {
+                        uint64_t charaPtr = 0;
+                        uintptr_t entryPtrAddr = static_cast<uintptr_t>(saveRoot) + tables[ti] +
+                                                 static_cast<uintptr_t>(i * 0x20 + 0x18);
+                        if (!SafeReadU64(entryPtrAddr, charaPtr) ||
+                            !IsValidUserPtr(static_cast<uintptr_t>(charaPtr))) {
+                            continue;
+                        }
+                        if (!SafeCopyMem(static_cast<uintptr_t>(charaPtr) + t.charaNameOff, headBuf, headSize)) {
+                            continue;
+                        }
+                        int32_t slot = -1;
+                        uint32_t charaID = 0;
+                        std::memcpy(&slot, headBuf + slotRel, sizeof(slot));
+                        std::memcpy(&charaID, headBuf + idRel, sizeof(charaID));
+                        if (slot < 0 || slot > 3 || !out.slotInGame[slot].empty()) {
+                            continue;
+                        }
+                        uint32_t recordMode = 0;
+                        SafeReadU32(static_cast<uintptr_t>(charaPtr) + t.charaNameOff + 0x5F84, recordMode);
+                        uint64_t snapPtr = 0;
+                        bool snapReadable = false;
+                        uint32_t snapIsOnline = 0;
+                        if (SafeReadU64(static_cast<uintptr_t>(charaPtr) + t.charaNameOff + 0x5F38, snapPtr) &&
+                            IsValidUserPtr(static_cast<uintptr_t>(snapPtr))) {
+                            if (SafeReadU32(static_cast<uintptr_t>(snapPtr) + 0x1C8, snapIsOnline)) {
+                                snapReadable = true;
+                            }
+                        }
+                        if (!IsValidCharaEntry(slot, charaID, recordMode, snapReadable, snapIsOnline)) {
+                            continue;
+                        }
+                        size_t nameEnd = 0x29;
+                        if (nameEnd > slotRel) {
+                            nameEnd = slotRel;
+                        }
+                        std::string name = CleanGameNickname(headBuf, nameEnd);
+                        if (name.empty() && snapReadable && snapIsOnline != 0) {
+                            uint8_t strBuf[0x20];
+                            if (SafeCopyMem(static_cast<uintptr_t>(snapPtr) + 0x208, strBuf, sizeof(strBuf))) {
+                                name = SafeReadMsvcString(strBuf);
+                            }
+                        }
+                        if (!name.empty()) {
+                            out.slotInGame[slot] = name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // d. Fill missing slots from SBA_SLOT_HANDLES
+    if (t.hasSBA && t.pSbaSlotHandles && t.ppEntityTable) {
+        uint64_t entTbl = 0, entPtrArr = 0, entIDArr = 0;
+        if (SafeReadU64(t.ppEntityTable, entTbl) && IsValidUserPtr(static_cast<uintptr_t>(entTbl)) &&
+            SafeReadU64(static_cast<uintptr_t>(entTbl) + 0x20, entPtrArr) && IsValidUserPtr(static_cast<uintptr_t>(entPtrArr)) &&
+            SafeReadU64(static_cast<uintptr_t>(entTbl) + 0x48, entIDArr) && IsValidUserPtr(static_cast<uintptr_t>(entIDArr))) {
+            uint8_t handlesBuf[4 * 0x18];
+            if (SafeCopyMem(t.pSbaSlotHandles, handlesBuf, sizeof(handlesBuf))) {
+                for (int i = 0; i < 4; ++i) {
+                    const uint8_t* entry = handlesBuf + i * 0x18;
+                    uint32_t idxPlus1 = 0;
+                    uint64_t entity = 0, entID = 0;
+                    std::memcpy(&idxPlus1, entry + 0, sizeof(idxPlus1));
+                    std::memcpy(&entity, entry + 8, sizeof(entity));
+                    std::memcpy(&entID, entry + 16, sizeof(entID));
+                    if (idxPlus1 == 0 || idxPlus1 > 65536 || !IsValidUserPtr(static_cast<uintptr_t>(entity))) {
+                        continue;
+                    }
+                    uintptr_t tableIdx = static_cast<uintptr_t>(idxPlus1 - 1) * 8;
+                    uint64_t gotEnt = 0, gotID = 0;
+                    if (!SafeReadU64(static_cast<uintptr_t>(entPtrArr) + tableIdx, gotEnt) ||
+                        !SafeReadU64(static_cast<uintptr_t>(entIDArr) + tableIdx, gotID) ||
+                        gotEnt != entity || gotID != entID) {
+                        continue;
+                    }
+                    uint64_t slotObj = 0;
+                    uint32_t slotRaw = 0;
+                    if (!SafeReadU64(static_cast<uintptr_t>(entity) + 0x58, slotObj) ||
+                        !IsValidUserPtr(static_cast<uintptr_t>(slotObj)) ||
+                        !SafeReadU32(static_cast<uintptr_t>(slotObj) + 0x14, slotRaw)) {
+                        continue;
+                    }
+                    int32_t slot = static_cast<int32_t>(slotRaw);
+                    if (slot < 0 || slot > 3 || !out.slotInGame[slot].empty()) {
+                        continue;
+                    }
+                    uint64_t actor = 0, snapPtr = 0;
+                    uint32_t isOnline = 0;
+                    if (!SafeReadU64(static_cast<uintptr_t>(entity) + 0x70, actor) ||
+                        !IsValidUserPtr(static_cast<uintptr_t>(actor)) ||
+                        !SafeReadU64(static_cast<uintptr_t>(actor) + 0x153B0 + 0x5EA0, snapPtr) ||
+                        !IsValidUserPtr(static_cast<uintptr_t>(snapPtr)) ||
+                        !SafeReadU32(static_cast<uintptr_t>(snapPtr) + 0x1C8, isOnline) ||
+                        isOnline == 0) {
+                        continue;
+                    }
+                    uint8_t strBuf[0x20];
+                    if (SafeCopyMem(static_cast<uintptr_t>(snapPtr) + 0x208, strBuf, sizeof(strBuf))) {
+                        std::string name = SafeReadMsvcString(strBuf);
+                        if (!name.empty()) {
+                            out.slotInGame[slot] = name;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 std::string CollectPartySnapshotJson(PartyHandle handle) {
     if (!handle || !EnsurePartyProcs()) {
         return BuildSimplePartyJson(g_hasPartyHook.load(std::memory_order_acquire), "not_in_room");
@@ -3067,15 +3771,78 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
         }
     }
 
+    // Snapshot cached peer identities, id_container, and leader_name in one lock acquire.
     std::unordered_map<std::string, PeerIdentity> peerMetaSnap;
     std::string idContainerSnap;
+    std::string leaderNameSnap;
     if (g_peerMetaLockInit) {
         EnterCriticalSection(&g_peerMetaLock);
         peerMetaSnap = g_peerMetaByEntityId;
         idContainerSnap = g_lastIdContainer;
+        leaderNameSnap = g_lastLeaderName;
         LeaveCriticalSection(&g_peerMetaLock);
     }
 
+    // Read deterministic in-game names & LobbyPlayFab member table (1 Hz, kernel-safe ReadProcessMemory).
+    DeterministicNamesSnapshot detNames{};
+    ReadDeterministicGameNames(detNames);
+
+    std::unordered_map<std::string, size_t> memIdxByNormId;
+    std::string hostNormId;
+    int minJoinSeq = 0;
+    bool hasMinJoinSeq = false;
+    for (size_t i = 0; i < detNames.lobbyMembers.size(); ++i) {
+        const MemLobbyMember& mm = detNames.lobbyMembers[i];
+        memIdxByNormId[mm.normId] = i;
+        if (mm.isOwner && hostNormId.empty()) {
+            hostNormId = mm.normId;
+        }
+        if (mm.joinSeq > 0 && (!hasMinJoinSeq || mm.joinSeq < minJoinSeq)) {
+            minJoinSeq = mm.joinSeq;
+            hasMinJoinSeq = true;
+        }
+    }
+    if (hostNormId.empty() && hasMinJoinSeq) {
+        for (const auto& mm : detNames.lobbyMembers) {
+            if (mm.joinSeq == minJoinSeq) {
+                hostNormId = mm.normId;
+                break;
+            }
+        }
+    }
+
+    std::vector<IdContainerSlot> idSlots = ParseIdContainerSlots(idContainerSnap);
+    std::unordered_map<std::string, int> idSlotByNormId;
+    int minIdOrder = 0;
+    bool hasMinIdOrder = false;
+    std::string minIdOrderNormId;
+    for (const auto& s : idSlots) {
+        if (s.slot >= 0) {
+            idSlotByNormId[s.normId] = s.slot;
+        }
+        if (s.joinOrder > 0 && (!hasMinIdOrder || s.joinOrder < minIdOrder)) {
+            minIdOrder = s.joinOrder;
+            hasMinIdOrder = true;
+            minIdOrderNormId = s.normId;
+        }
+    }
+    if (hostNormId.empty() && hasMinIdOrder) {
+        hostNormId = minIdOrderNormId;
+    }
+
+    struct RawPeerRow {
+        bool isLocal = false;
+        std::string entityId;
+        std::string normId;
+        uint16_t uniqueId = 0;
+        int rttMs = -1;
+        std::string connState;
+        bool isRelay = false;
+        std::string connType;
+    };
+
+    std::vector<RawPeerRow> rawPeers;
+    rawPeers.reserve(8);
     std::vector<std::string> emittedNormIds;
     emittedNormIds.reserve(8);
     auto hasEmittedNormId = [&emittedNormIds](const std::string& normId) -> bool {
@@ -3087,10 +3854,7 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
         return false;
     };
 
-    std::string peersJson;
-    peersJson.reserve(640);
-    peersJson.push_back('[');
-    bool firstPeer = true;
+    std::string normLocalId = NormalizeEntityId(localEntityId);
     if (eps && epCount > 0) {
         for (uint32_t i = 0; i < epCount; ++i) {
             if (!eps[i]) continue;
@@ -3105,20 +3869,9 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
             if (g_partyProcs.endpointGetEntityId(eps[i], &eid) == kPartyErrorSuccess && eid) {
                 entityId = eid;
             }
-
             std::string normId = NormalizeEntityId(entityId);
             if (!normId.empty()) {
                 emittedNormIds.push_back(normId);
-            }
-
-            std::string peerName;
-            std::string peerPlatform;
-            if (!normId.empty() && !peerMetaSnap.empty()) {
-                auto it = peerMetaSnap.find(normId);
-                if (it != peerMetaSnap.end()) {
-                    peerName = it->second.name;
-                    peerPlatform = it->second.platform;
-                }
             }
 
             uint16_t uniqueId = 0;
@@ -3157,67 +3910,183 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
                 peerConnState = "connecting";
             }
 
-            if (!firstPeer) {
-                peersJson.push_back(',');
-            }
-            firstPeer = false;
-
-            peersJson.append("{\"local\":");
-            peersJson.append(isLocalEndpoint ? "true" : "false");
-            peersJson.append(",\"entity_id\":");
-            AppendJsonString(peersJson, entityId.c_str());
-            peersJson.append(",\"name\":");
-            AppendJsonString(peersJson, peerName.c_str());
-            peersJson.append(",\"platform\":");
-            AppendJsonString(peersJson, peerPlatform.c_str());
-            char numBuf[192];
-            std::snprintf(numBuf, sizeof(numBuf),
-                          ",\"unique_id\":%u,\"rtt_ms\":%d,\"connection_state\":\"%s\","
-                          "\"is_relay\":%s,\"connection_type\":\"%s\"}",
-                          static_cast<unsigned>(uniqueId),
-                          rttMs,
-                          peerConnState,
-                          isRelay ? "true" : "false",
-                          connTypeStr);
-            peersJson.append(numBuf);
+            RawPeerRow row{};
+            row.isLocal = isLocalEndpoint;
+            row.entityId = entityId;
+            row.normId = normId;
+            row.uniqueId = uniqueId;
+            row.rttMs = rttMs;
+            row.connState = peerConnState;
+            row.isRelay = isRelay;
+            row.connType = connTypeStr;
+            rawPeers.push_back(row);
         }
     }
 
-    // Emit any active lobby slot from id_container whose Party endpoint has not appeared in eps yet.
-    if (!idContainerSnap.empty()) {
-        std::string normLocalId = NormalizeEntityId(localEntityId);
-        std::vector<std::string> slotIds = ParseIdContainerEntityIds(idContainerSnap);
-        for (const auto& slotEid : slotIds) {
-            std::string normSlotId = NormalizeEntityId(slotEid);
-            if (normSlotId.empty() || hasEmittedNormId(normSlotId)) {
-                continue;
-            }
-            emittedNormIds.push_back(normSlotId);
-            bool isLocalSlot = (!normLocalId.empty() && normSlotId == normLocalId);
-            std::string peerName;
-            std::string peerPlatform;
-            auto it = peerMetaSnap.find(normSlotId);
-            if (it != peerMetaSnap.end()) {
-                peerName = it->second.name;
-                peerPlatform = it->second.platform;
-            }
-            if (!firstPeer) {
-                peersJson.push_back(',');
-            }
-            firstPeer = false;
-            peersJson.append("{\"local\":");
-            peersJson.append(isLocalSlot ? "true" : "false");
-            peersJson.append(",\"entity_id\":");
-            AppendJsonString(peersJson, slotEid.c_str());
-            peersJson.append(",\"name\":");
-            AppendJsonString(peersJson, peerName.c_str());
-            peersJson.append(",\"platform\":");
-            AppendJsonString(peersJson, peerPlatform.c_str());
-            peersJson.append(",\"unique_id\":0,\"rtt_ms\":-1,\"connection_state\":\"connecting\","
-                             "\"is_relay\":false,\"connection_type\":\"unknown\"}");
+    // Merge connecting members not yet in eps: LobbyPlayFab vector first, then id_container.
+    for (const auto& mm : detNames.lobbyMembers) {
+        if (mm.normId.empty() || hasEmittedNormId(mm.normId)) {
+            continue;
         }
+        emittedNormIds.push_back(mm.normId);
+        RawPeerRow row{};
+        row.isLocal = mm.isLocal || (!normLocalId.empty() && mm.normId == normLocalId);
+        row.entityId = mm.entityId;
+        row.normId = mm.normId;
+        row.uniqueId = 0;
+        row.rttMs = -1;
+        row.connState = "connecting";
+        row.isRelay = false;
+        row.connType = "unknown";
+        rawPeers.push_back(row);
+    }
+    for (const auto& s : idSlots) {
+        if (s.normId.empty() || hasEmittedNormId(s.normId)) {
+            continue;
+        }
+        emittedNormIds.push_back(s.normId);
+        RawPeerRow row{};
+        row.isLocal = (!normLocalId.empty() && s.normId == normLocalId);
+        row.entityId = s.entityId;
+        row.normId = s.normId;
+        row.uniqueId = 0;
+        row.rttMs = -1;
+        row.connState = "connecting";
+        row.isRelay = false;
+        row.connType = "unknown";
+        rawPeers.push_back(row);
+    }
+
+    struct ResolvedPersist {
+        std::string normId;
+        std::string inGameName;
+        std::string platformName;
+        std::string platform;
+    };
+    std::vector<ResolvedPersist> toPersist;
+    toPersist.reserve(rawPeers.size());
+
+    std::string peersJson;
+    peersJson.reserve(1024);
+    peersJson.push_back('[');
+    bool firstPeer = true;
+
+    for (const auto& row : rawPeers) {
+        const MemLobbyMember* mm = nullptr;
+        if (!row.normId.empty()) {
+            auto mit = memIdxByNormId.find(row.normId);
+            if (mit != memIdxByNormId.end()) {
+                mm = &detNames.lobbyMembers[mit->second];
+            }
+        }
+        const PeerIdentity* cached = nullptr;
+        if (!row.normId.empty()) {
+            auto cit = peerMetaSnap.find(row.normId);
+            if (cit != peerMetaSnap.end()) {
+                cached = &cit->second;
+            }
+        }
+
+        bool isLocal = row.isLocal || (mm && mm->isLocal) ||
+                       (!normLocalId.empty() && !row.normId.empty() && row.normId == normLocalId);
+        bool isLeader = false;
+        if (!hostNormId.empty()) {
+            isLeader = (!row.normId.empty() && row.normId == hostNormId);
+        } else if (row.uniqueId == 1) {
+            isLeader = true;
+        }
+
+        int slot = -1;
+        if (mm && mm->slot >= 0) {
+            slot = mm->slot;
+        } else if (!row.normId.empty()) {
+            auto sit = idSlotByNormId.find(row.normId);
+            if (sit != idSlotByNormId.end()) {
+                slot = sit->second;
+            }
+        }
+
+        std::string platformName;
+        if (mm && !mm->platformName.empty()) {
+            platformName = mm->platformName;
+        } else if (cached && !cached->name.empty()) {
+            platformName = cached->name;
+        }
+
+        std::string platform;
+        if (mm && !mm->platform.empty()) {
+            platform = mm->platform;
+        } else if (cached && !cached->platform.empty()) {
+            platform = NormalizePlatformLabel(cached->platform);
+        }
+
+        std::string inGameName;
+        if (isLocal && !detNames.localInGameName.empty()) {
+            inGameName = detNames.localInGameName;
+        } else if (slot >= 0 && slot < 4 && !detNames.slotInGame[slot].empty()) {
+            inGameName = detNames.slotInGame[slot];
+        }
+        if (isLocal && inGameName.empty() && slot >= 0 && slot < 4 && !detNames.slotInGame[slot].empty()) {
+            inGameName = detNames.slotInGame[slot];
+        }
+        if (inGameName.empty() && isLeader && !leaderNameSnap.empty()) {
+            inGameName = leaderNameSnap;
+        }
+        if (inGameName.empty() && cached && !cached->inGameName.empty()) {
+            inGameName = cached->inGameName;
+        }
+
+        std::string displayName = !inGameName.empty() ? inGameName : platformName;
+
+        if (!row.normId.empty() &&
+            (!inGameName.empty() || !platformName.empty() || !platform.empty())) {
+            toPersist.push_back(ResolvedPersist{row.normId, inGameName, platformName, platform});
+        }
+
+        if (!firstPeer) {
+            peersJson.push_back(',');
+        }
+        firstPeer = false;
+
+        peersJson.append("{\"local\":");
+        peersJson.append(isLocal ? "true" : "false");
+        peersJson.append(",\"leader\":");
+        peersJson.append(isLeader ? "true" : "false");
+        char slotBuf[32];
+        std::snprintf(slotBuf, sizeof(slotBuf), ",\"slot\":%d", slot);
+        peersJson.append(slotBuf);
+        peersJson.append(",\"entity_id\":");
+        AppendJsonString(peersJson, row.entityId.c_str());
+        peersJson.append(",\"name\":");
+        AppendJsonString(peersJson, displayName.c_str());
+        peersJson.append(",\"in_game_name\":");
+        AppendJsonString(peersJson, inGameName.c_str());
+        peersJson.append(",\"platform_name\":");
+        AppendJsonString(peersJson, platformName.c_str());
+        peersJson.append(",\"platform\":");
+        AppendJsonString(peersJson, platform.c_str());
+        char numBuf[192];
+        std::snprintf(numBuf, sizeof(numBuf),
+                      ",\"unique_id\":%u,\"rtt_ms\":%d,\"connection_state\":\"%s\","
+                      "\"is_relay\":%s,\"connection_type\":\"%s\"}",
+                      static_cast<unsigned>(row.uniqueId),
+                      row.rttMs,
+                      row.connState.c_str(),
+                      row.isRelay ? "true" : "false",
+                      row.connType.c_str());
+        peersJson.append(numBuf);
     }
     peersJson.push_back(']');
+
+    // Persist newly resolved in-game/platform identities back into session cache.
+    if (!toPersist.empty() && g_peerMetaLockInit) {
+        ULONGLONG now = GetTickCount64();
+        EnterCriticalSection(&g_peerMetaLock);
+        for (const auto& p : toPersist) {
+            UpsertPeerIdentityLocked(p.normId, p.inGameName, p.platformName, p.platform, now);
+        }
+        LeaveCriticalSection(&g_peerMetaLock);
+    }
 
     const char* topState = (localEp != nullptr) ? "connected" : "connecting";
     std::string out;
@@ -3812,6 +4681,7 @@ bool TryInstallPartyIATHook() {
     }
 
     g_hasPartyHook.store(true, std::memory_order_release);
+    ResolvePlayerNameTargets();
     return true;
 }
 
@@ -4830,6 +5700,7 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
         bool steamOK = TryInstallIATHook();
         TryInstallPartyIATHook();
         TryInstallLobbyProbe();
+        ResolvePlayerNameTargets();
         bool questJoinOK = TryInstallQuestJoinHook();
         bool qmHooksOK = TryInstallQuestMatchHooks();
         if (steamOK && questJoinOK && qmHooksOK) {
