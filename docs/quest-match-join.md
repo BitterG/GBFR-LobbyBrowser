@@ -1,6 +1,6 @@
 # 任务匹配房间「一键加入」实现、根因分析与验证指南
 
-> 版本基线：游戏 `granblue_fantasy_relink.exe`（2026-12-03 patch）、插件 build `2026-12-09.2`、
+> 版本基线：游戏 `granblue_fantasy_relink.exe`（2026-12-03 patch）、插件 build `2026-12-09.3`、
 > 客户端 `gbfr-lobby-browser.exe`（2026-12-09 构建）
 > IDB：`E:\SteamLibrary\steamapps\common\Granblue Fantasy Relink\granblue_fantasy_relink.exe.i64`
 > 详细逆向与 C++ 规格：`docs/quest-match-real-path.md`
@@ -12,12 +12,12 @@
 
 早期方案（build `.14`–`.31`）在 PlayFab Lobby / Party 层面其实已经加入成功，但因为**直接调用 `EnterQuickMatchFSM`（`sub_1403DB1A0`）绕过了父级 UI 行为树流程 `0x08362AC1`**，加上错误轮询写 `ReadyMgr` 位（把 **bit 13 = 取消匹配** 误当作就绪位）和过早释放 `g_pinActive` / 配置键 17，导致无法进入准备、手动准备被房主拒绝退回未准备、队友卡在 `ChangePartyJoinEnable`（bit 29 屏障）且永不触发场景出发（`scene 3 → 4 → 5 → 6`）。
 
-**现已定位全部 5 项根因并完成端到端修复与实机验证（build `2026-12-09.1` 验证 4 人任务匹配进本成功，build `2026-12-09.2` 完成零开销热路径优化与 4 人延迟面板全员补齐）**：
+**现已定位全部 5 项根因并完成端到端修复与实机验证（build `2026-12-09.1` 验证 4 人任务匹配进本成功，build `2026-12-09.2` 完成零开销热路径优化与 4 人延迟面板全员补齐，build `2026-12-09.3` 新增 `Switch 2`（平台 5）全链路支持与确定性玩家游戏内昵称解析）**：
 1. 改为走游戏原生任务准备 HUD 入口：**`GameMgr::SetMatchingParams(matchingType=0 公开匹配)` → `ClearQuest / AcceptQuest` → 等 2 帧 HUD 就绪 → 调用 `ControllerHudQuestReady::OnConfirmPressed`（`0x14265DD10`）打开真实 UI 流程 `0x08362AC1`**；
 2. 彻底移除有害的 `ApplyAutoReadyForLocalSlot()`（不再手动写 bit 13 / bit 29），由 `0x08362AC1` 原生驱动 `StartMatchingHost` → `CheckMatchingResult` → `ChangePartyJoinEnable`（bit 29）→ `DecisionStartQuestOnMulti`（`MultiQuestPartyEntityContainer::syncStart`，P2P `0xC`/`0xD` + bit 5 × 2）→ `QuestReadyStartQuest`（`scene 3 → 4 → 5 → 6`）；
 3. 将 HTTP 200 提前返回（`g_pinHttpSignaled`）与 `g_pinActive` / 配置键 17 置零生命周期解耦，保持 pin 与 key 17 = 0 直到 `QuickMatchStateHost` 退出（`postState == -1`）；
-4. **零每帧掉帧优化（build `2026-12-09.2`）**：所有诊断探针默认关闭（仅在请求非 lite `/health` 或 `/health?probe=1` 时按需开启 15s，`?probe=0` 立即关闭）；`IsInExeImage` 缓存可读 PE 节区间跳过 `VirtualQuery`；Go 客户端 `CheckHealth` 改为请求 `/health?lite=1`；正常游戏与匹配热路径每帧 **0 次 `VirtualQuery`、0 次 `EnterCriticalSection`**；
-5. **延迟悬浮窗 4 人全显与布局修复（build `2026-12-09.2`）**：插件保留跨房间的 `g_peerMetaByEntityId` 昵称缓存（去前导 `0` + 大小写归一化匹配）、多网络优先选端点数最多的 Party 网络，并从 `id_container` 合并尚未建立 Party 端点的在房成员（`connecting` 状态）；Go 端改为**远端队友优先、`（本机）`置底**、单行紧凑摘要栏（`区域 / 中继 / 人数`），且在字号 17–20 下自动保证 4 行完整不裁切。
+4. **零每帧掉帧优化（build `2026-12-09.2`+）**：所有诊断探针默认关闭（仅在请求非 lite `/health` 或 `/health?probe=1` 时按需开启 15s，`?probe=0` 立即关闭）；`IsInExeImage` 缓存可读 PE 节区间跳过 `VirtualQuery`；Go 客户端 `CheckHealth` 改为请求 `/health?lite=1`；正常游戏与匹配热路径每帧 **0 次 `VirtualQuery`、0 次 `EnterCriticalSection`**；
+5. **游戏内玩家昵称、`Switch 2`（平台 5）与 4 人延迟面板（build `2026-12-09.3`）**：插件与 Go 客户端均通过 8 组 IDA 验证的唯一 AOB（无堆扫描）确定性读取 `LobbyPlayFab` 成员表、`LocalProfile`、`SaveRoot`（含 AI 队友过滤）与 `SBA_SLOT_HANDLES`，输出 `in_game_name`、`platform_name`、`slot`、`leader` 与平台枚举（`0=Windows / 1=Steam / 2=PS4 / 3=PS5 / 5=Switch 2`）；Go 端在主界面新增 `Switch 2` 筛选与徽章、在延迟悬浮窗以游戏内昵称为主显示（含 `[房主]` / `[平台]` / `(本机)`、远端按槽位优先、本机置底），并通过 10 分钟 EntityID 缓存与本地 `ReadProcessMemory` 兜底实现跨场景保留昵称及免重启兼容旧版 DLL。
 
 详细 IDA 证据、轨迹回放与全部 AOB/偏移见 [`docs/quest-match-real-path.md`](quest-match-real-path.md)。
 
@@ -30,11 +30,12 @@
 | 自由大厅 | ✅ | ✅ 进程内直连（`+connect_lobby` 回调） | 正常可用（3s 超时，未加载插件时回退复制会话 ID） |
 | 任务匹配 | ✅（任务名/#HEX/难度/战力/人数/平台/房主/会话ID） | ✅ 原生 UI 流程 `0x08362AC1` + 匹配 pin | 恢复「全部房间 / 任务匹配 / 自由大厅」切换、点击「加入」/「直接加入房间」与双击进房（25s 超时 + 完整中文错误提示） |
 
-延迟悬浮窗（`延迟显示`）：
-- 支持 `GET /party` 新增的 `local`、`name`、`platform` 字段，以及由 `id_container` 补齐的 `connecting` 成员（`unique_id: 0` 时不显示 `#0`）；
-- 列表顺序为**远端队友置顶（已连接按 `UniqueID` 升序，其后为连接中成员）、`(本机)` 置底**，确保 4 人满房时 3 名队友永不被挤出视口；
+延迟悬浮窗（`延迟显示`）与平台支持：
+- 主界面房间列表新增 **`Switch 2`（平台枚举 `5`）**与 **`Windows`（`0`）**识别（缺失 `leader_platform` 正确默认 `-1`「未知」），筛选栏新增 `Switch 2` 复选框与独立配色徽章；
+- `GET /party` 除 `local`、`platform` 外，新增 **`in_game_name`（游戏内角色/玩家名）**、**`platform_name`**、**`slot`（`0..3`，缺失为 `-1`）**与 **`leader`（房主标记）**；
+- 列表顺序为**远端队友置顶（按 `Slot 0..3` 升序 → 已连接 `UniqueID` 升序 → 连接中成员）、`(本机)` 置底**，确保 4 人满房时 3 名队友永不被挤出视口；
 - 摘要栏精简为单行 `区域 / 中继 / 人数`，紧凑行距在 `544×285`、`font_size: 17` 下可无裁切完整显示 4 行，并在更大字号（如 20）时自动通过 `SetSize` 增高默认最小高度（不缩小用户拉高后的窗口）；
-- 远端成员优先显示 `昵称 [平台] #UniqueID`（`PlayStation4`/`PlayStation5` 自动缩写为 `PS4`/`PS5`），本机端点清晰标注 `(本机)` / `本机` / `本地端点`，无其他成员时显示 `等待其他联机成员接入…`。
+- 玩家列优先显示 `游戏内昵称` + `[房主]`（若为房主）+ `[平台]`（`Steam / PS4 / PS5 / Switch 2 / Windows`）+ `(本机)`（仅在无昵称回退为 EntityID 时附 `#UniqueID`），无其他成员时显示 `等待其他联机成员接入…`。
 
 ---
 
@@ -53,7 +54,7 @@ Go 客户端 gbfr-lobby-browser.exe
    │     POST /join          进程内加入（自由大厅 / 任务匹配原生 UI 流程）
    │     GET  /ready         诊断用按需位切换（不再自动触发）
    ▼
-插件 plugin/gbfr_join_bridge.cpp（以 xinput9_1_0.dll 代理方式加载，build 2026-12-09.2）
+插件 plugin/gbfr_join_bridge.cpp（以 xinput9_1_0.dll 代理方式加载，build 2026-12-09.3）
    │  IAT hooks：SteamAPI_RunCallbacks、PartyStartProcessingStateChanges、PartyCleanup、
    │             PFLobbyGetLobbyProperty / SearchProperty / MemberProperty（PFEntityKey.id → 昵称/平台）、
    │             PFMultiplayerStartProcessingLobbyStateChanges
@@ -70,7 +71,7 @@ Go 客户端 gbfr-lobby-browser.exe
       → QuestReadyStartQuest (QuestFade, scene 3 → 4 → 5 → 6)
 ```
 
-插件通过 **20 组唯一 AOB 扫描 + 18 组 RIP 相对地址解析**定位全部目标（适配 ASLR，无硬编码绝对地址）。
+插件通过 **28 组唯一 AOB 扫描 + RIP 相对地址解析**定位全部目标（20 组进房/探针 AOB + 8 组玩家游戏内昵称 AOB，全部在 IDA `.text` 唯一 1 匹配，适配 ASLR，无硬编码绝对地址）。
 
 ---
 
@@ -199,10 +200,11 @@ Go 客户端 gbfr-lobby-browser.exe
   - `pin_phase`：`"idle"` / `"wait_hud"` / `"matching"`
   - `key17_held`：配置键 17 是否正被置零保持
 
-### `GET /party`
-- 每次调用会激活 3.5 秒的按需 Party 采样窗口（采样间隔 1000ms，空闲关闭悬浮窗后自动停止采样）；
+### `GET /party`（build `2026-12-09.3`）
+- 每次调用激活 3.5 秒按需 Party 采样窗口（1 Hz，空闲关闭悬浮窗后自动停止采样）；所有内核安全读取（`SafeCopyMem` / `ReadProcessMemory(GetCurrentProcess(), ...)`）仅在 1 Hz 采样内执行，零每帧热路径开销；
 - 存在多个 Party 网络时自动选择端点数最多的网络（平局优先包含本机端点的网络）；
-- 返回 `local`（bool）、`entity_id`、`name`、`platform`、`unique_id`、`rtt_ms`、`connection_state`、`is_relay`、`connection_type`，并通过 `id_container` 补齐尚未完成 Party 握手的在房槽位（`unique_id: 0`, `connection_state: "connecting"`）。
+- 通过一次性解析的 8 组唯一 AOB（`LobbyPlayFab` 成员表 `0x180/0x188/stride=0x60/slot=+0x28`、`LocalProfile +0x434`、`SaveRoot` `online=0xDC0 / active=0xD40` + `CharaData` `name=+0x34F8 / slot=+0x3524 / id=+0x3528` 含 AI 过滤、`SBA_SLOT_HANDLES`）与 `leader_name` / `id_container` 融合，返回 `local`、`leader`、`slot`、`entity_id`、`name`、`in_game_name`、`platform_name`、`platform`、`unique_id`、`rtt_ms`、`connection_state`、`is_relay`、`connection_type`，并持久回写至跨房间 `g_peerMetaByEntityId` 缓存；
+- Go 客户端在 `internal/gamejoin/names_windows.go` 中内置同样的确定性 AOB 直读兜底与 10 分钟 EntityID 身份缓存（`PartyPeer.UnmarshalJSON` 对旧版 DLL 省略的 `slot` 默认解码为 `-1`），保证任务 ↔ 城镇切换期间昵称不丢失，且兼容未重启游戏的旧版插件。
 
 ### `POST /join` 新增错误码（任务匹配）
 `invalid_quest_id` (400)、`hud_unavailable` (409)、`hud_not_ready` (409)、`hud_wait_aborted` (409)、`hud_confirm_blocked` (409)、`quest_requirements_not_met` (409)、`accept_quest_failed` (500)，Go 客户端均已映射为中文提示。
@@ -226,7 +228,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_plugin.ps1
 # 4) 重新启动游戏并进入城镇，验证插件健康状态与真实 UI 入口钩子
 Invoke-RestMethod http://127.0.0.1:28810/health?lite=1 | ConvertTo-Json -Depth 4
 # 期望确认：
-#   build              == "2026-12-09.2"
+#   build              == "2026-12-09.3"
 #   has_hook           == true
 #   has_quest_hook     == true
 #   has_qm_hooks       == true
@@ -235,7 +237,8 @@ Invoke-RestMethod http://127.0.0.1:28810/health?lite=1 | ConvertTo-Json -Depth 4
 
 # 5) 启动 gbfr-lobby-browser.exe 验证：
 #   - 顶部桥接徽章显示「进程内直连已就绪」（通过 GET /health?lite=1 获取，不触发重探针）
-#   - 打开设置 → 开启「延迟显示」悬浮窗，进入 4 人任务房核对：3 名队友置顶 + (本机) 置底共 4 行完整不裁切、昵称/平台/RTT 正常，且匹配与进本全程帧率无明显下降
+#   - 筛选栏确认新增「Switch 2」复选框，Switch 2（platform=5）房主显示独立徽章
+#   - 打开设置 → 开启「延迟显示」悬浮窗，进入 4 人任务房核对：优先显示玩家游戏内昵称（含 [房主] / [平台] / (本机)），3 名队友按槽位置顶 + (本机) 置底共 4 行完整不裁切，任务结束回城不丢昵称，且匹配与进本全程帧率无明显下降
 #   - 切到「任务匹配」或「全部房间」，双击或点「加入」一个可加入的任务匹配房：
 #       * 观察游戏内自动接取目标任务、打开任务准备 UI 流程并进入匹配（match_type_1beb8=0）
 #       * 房满后不出现“准备又变回未准备”，自动通过 bit 29 / bit 5 同步并出发进本（scene 3 → 4 → 5 → 6）
