@@ -164,6 +164,52 @@ func (a *AppState) renderSettingsModal(c *ui.Context) {
 								FontSize(a.fontSize(-1)).TextColor(ColSilver)
 						})
 					})
+
+					ui.Box(c).Height(1).Background(ColBorder)
+
+					// Section 3: Version & Update Check
+					ui.Column(c).Gap(8).Children(func() {
+						ui.Text(c, "版本与更新").FontSize(a.fontSize(1)).Bold().TextColor(ColIvory)
+
+						ui.Column(c).Background(ColHeaderBg).Border(1, ColBorder).Radius(6).Padding(10, 12).Gap(8).Children(func() {
+							ui.Row(c).AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+								ui.Text(c, "当前版本").FontSize(a.fontSize(0)).TextColor(ColSilver)
+								pillScaled(c, a.appVersion, ColPanelBg, ColGoldSoft, a.fontSize(0))
+								ui.Spacer(c)
+
+								if a.updateChecking {
+									ui.Spinner(c).Label("正在检测更新")
+									ui.Button(c, "检测中…").Disabled(true)
+								} else {
+									if ui.Button(c, "检测更新").Clicked() {
+										a.CheckForUpdates()
+									}
+									if a.updateHasNew {
+										if ui.PrimaryButton(c, "前往下载").Clicked() && a.openURL != nil {
+											_ = a.openURL(a.updateURL)
+										}
+									} else if a.updateErr != "" {
+										if ui.Button(c, "打开 Releases").Clicked() && a.openURL != nil {
+											_ = a.openURL(DefaultReleasesURL)
+										}
+									}
+								}
+							})
+
+							if a.updateErr != "" {
+								ui.Text(c, a.updateErr).FontSize(a.fontSize(-1)).TextColor(ColErrText)
+							} else if a.updateStatus != "" {
+								stCol := ColSilver
+								if a.updateHasNew {
+									stCol = ColOpenText
+								}
+								txt := ui.Text(c, a.updateStatus).FontSize(a.fontSize(-1)).TextColor(stCol)
+								if a.updateHasNew {
+									txt.Bold()
+								}
+							}
+						})
+					})
 				})
 			})
 		})

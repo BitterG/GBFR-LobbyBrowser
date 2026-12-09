@@ -105,6 +105,8 @@ type AppOptions struct {
 	SaveSettings func(config.Settings) error
 	RunOnMain    func(func())
 	Now          func() time.Time
+	Version      string
+	CheckUpdate  UpdateChecker
 }
 
 // DefaultPageSize is the number of lobby rows shown per UI page.
@@ -173,6 +175,16 @@ type AppState struct {
 	nowFn        func() time.Time
 
 	settingsOpen bool
+
+	appVersion       string
+	checkUpdate      UpdateChecker
+	bgUpdateChecking atomic.Bool
+	updateChecking   bool
+	updateHasNew     bool
+	updateLatestTag  string
+	updateURL        string
+	updateStatus     string
+	updateErr        string
 
 	verifiedPasswords map[string][32]byte // LobbyID -> PasswordToken
 
@@ -279,6 +291,11 @@ func NewAppState(opts AppOptions) *AppState {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	appVer := NormalizeVersionDisplay(opts.Version)
+	checkUpdate := opts.CheckUpdate
+	if checkUpdate == nil {
+		checkUpdate = NewGitHubUpdateChecker(DefaultGitHubOwner, DefaultGitHubRepo, appVer)
+	}
 	a := &AppState{
 		fetcher:         opts.Fetcher,
 		bridge:          opts.Bridge,
@@ -292,6 +309,9 @@ func NewAppState(opts AppOptions) *AppState {
 		saveSettings:    saveFn,
 		runOnMain:       runOnMain,
 		nowFn:           nowFn,
+		appVersion:      appVer,
+		checkUpdate:     checkUpdate,
+		updateURL:       DefaultReleasesURL,
 		titleID:         titleID,
 		pageSize:        DefaultPageSize,
 		currentPage:     1,
@@ -339,6 +359,11 @@ func (a *AppState) SetWindow(w *mygo.Window) {
 // Settings returns a copy of the current normalized settings.
 func (a *AppState) Settings() config.Settings {
 	return a.settings
+}
+
+// Version returns the normalized application version string (e.g. "v1.0.0").
+func (a *AppState) Version() string {
+	return a.appVersion
 }
 
 func (a *AppState) persistSettings() {

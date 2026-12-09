@@ -19,6 +19,9 @@ import (
 	"gbfr-lobby-browser/internal/uiapp"
 )
 
+// AppVersion is the current software release version (overridable via -ldflags "-X main.AppVersion=...").
+var AppVersion = uiapp.DefaultAppVersion
+
 func main() {
 	origUsage := flag.Usage
 	flag.Usage = func() {
@@ -75,6 +78,7 @@ func main() {
 		FocusGame: gamejoin.FocusGameWindow,
 		OpenURL:   steam.OpenURL,
 		Settings:  settings,
+		Version:   AppVersion,
 	})
 
 	mygo.App.WhenReady(func() {

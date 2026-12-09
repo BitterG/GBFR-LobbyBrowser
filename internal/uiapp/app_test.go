@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -420,6 +421,10 @@ func TestFontSizeScalingAndSettingsModal(t *testing.T) {
 		"悬浮窗背景透明度",
 		"悬浮窗宽度",
 		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽左右/底部边缘或右下角可调整大小，高度默认自动贴合（手动调整高度后可点“自适应”或双击底边恢复）",
+		"版本与更新",
+		"当前版本",
+		"v1.0.0",
+		"检测更新",
 	} {
 		if !tester.HasText(expected) {
 			t.Fatalf("expected settings modal text %q", expected)
@@ -2798,5 +2803,213 @@ func TestOverlayMultiEdgeAndCornerDragResize(t *testing.T) {
 	wWest, _ := mockWin.Size()
 	if wWest != 580 {
 		t.Fatalf("expected west drag (-40) to widen overlay from 540 to 580, got %d", wWest)
+	}
+}
+
+func TestCompareVersionsAndGitHubReleaseChecker(t *testing.T) {
+	cmpCases := []struct {
+		a, b string
+		want int
+	}{
+		{"v1.0.0", "1.0.0", 0},
+		{"V1.0", "v1.0.0", 0},
+		{"v1.0.1", "v1.0.0", 1},
+		{"v1.10.0", "v1.2.0", 1},
+		{"v1.2.0", "v1.10.0", -1},
+		{"v1.0.0", "v1.0.0-rc.1", 1},
+		{"v1.0.0-beta.2", "v1.0.0-beta.10", -1},
+		{"v1.1.0-beta.1", "v1.0.0", 1},
+	}
+	for _, tc := range cmpCases {
+		if got := CompareVersions(tc.a, tc.b); got != tc.want {
+			t.Fatalf("CompareVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+
+	// 1. 200 OK JSON release response
+	var apiMode string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/latest":
+			if r.Header.Get("User-Agent") == "" {
+				t.Errorf("expected non-empty User-Agent header")
+			}
+			switch apiMode {
+			case "ok":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"tag_name":"v1.2.0","name":"UI 增强版","html_url":"https://github.com/BitterG/GBFR-LobbyBrowser/releases/tag/v1.2.0"}`))
+			case "404":
+				w.WriteHeader(http.StatusNotFound)
+			case "403":
+				w.WriteHeader(http.StatusForbidden)
+			}
+		case "/web/latest":
+			http.Redirect(w, r, srv.URL+"/BitterG/GBFR-LobbyBrowser/releases/tag/v1.1.5", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	checker := newGitHubUpdateCheckerWithURLs(
+		srv.URL+"/api/latest",
+		srv.URL+"/web/latest",
+		DefaultReleasesURL,
+		"GBFR-LobbyBrowser/v1.0.0",
+		srv.Client(),
+	)
+
+	apiMode = "ok"
+	info, err := checker(context.Background())
+	if err != nil {
+		t.Fatalf("ok mode returned error: %v", err)
+	}
+	if info.TagName != "v1.2.0" || info.Name != "UI 增强版" || info.NoReleases {
+		t.Fatalf("unexpected 200 release info: %+v", info)
+	}
+
+	// 2. 404 Not Found -> NoReleases cleanly handled
+	apiMode = "404"
+	info404, err := checker(context.Background())
+	if err != nil {
+		t.Fatalf("404 mode returned error: %v", err)
+	}
+	if !info404.NoReleases {
+		t.Fatalf("expected NoReleases=true on 404, got %+v", info404)
+	}
+
+	// 3. 403 API rate limit -> falls back to web /releases/latest 302 Location tag extraction
+	apiMode = "403"
+	info403, err := checker(context.Background())
+	if err != nil {
+		t.Fatalf("403 fallback returned error: %v", err)
+	}
+	if info403.TagName != "v1.1.5" || !strings.HasSuffix(info403.HTMLURL, "/releases/tag/v1.1.5") {
+		t.Fatalf("unexpected 403 web redirect fallback info: %+v", info403)
+	}
+}
+
+func TestSettingsVersionAndUpdateCheckFlow(t *testing.T) {
+	var (
+		mu         sync.Mutex
+		nextInfo   *ReleaseInfo
+		nextErr    error
+		openedURL  string
+		checkDone  = make(chan struct{}, 4)
+	)
+	app := NewAppState(AppOptions{
+		Version: "v1.0.0",
+		OpenURL: func(u string) error {
+			openedURL = u
+			return nil
+		},
+		SaveSettings: func(config.Settings) error { return nil },
+		RunOnMain: func(fn func()) {
+			fn()
+			select {
+			case checkDone <- struct{}{}:
+			default:
+			}
+		},
+		CheckUpdate: func(_ context.Context) (*ReleaseInfo, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return nextInfo, nextErr
+		},
+	})
+	defer app.Shutdown()
+
+	if app.Version() != "v1.0.0" {
+		t.Fatalf("Version() = %q, want v1.0.0", app.Version())
+	}
+
+	tester := ui.NewTester(app.View, 1260, 860)
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("open settings failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("v1.0.0") || !tester.HasText("检测更新") {
+		t.Fatalf("expected version v1.0.0 and 检测更新 button in settings modal")
+	}
+
+	waitCheck := func(label string) {
+		select {
+		case <-checkDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timed out waiting for update check callback", label)
+		}
+		tester.Frame()
+	}
+
+	// 1. Newer release v1.2.0 available -> shows update message + 前往下载 button opening release URL.
+	mu.Lock()
+	nextInfo = &ReleaseInfo{
+		TagName: "v1.2.0",
+		HTMLURL: "https://github.com/BitterG/GBFR-LobbyBrowser/releases/tag/v1.2.0",
+	}
+	nextErr = nil
+	mu.Unlock()
+	if err := tester.Click("检测更新"); err != nil {
+		t.Fatalf("click 检测更新 (new version) failed: %v", err)
+	}
+	waitCheck("new_version")
+	if !tester.HasText("发现新版本 v1.2.0（当前 v1.0.0）") {
+		t.Fatalf("expected newer version banner in settings, texts=%v", tester.Texts())
+	}
+	if err := tester.Click("前往下载"); err != nil {
+		t.Fatalf("click 前往下载 failed: %v", err)
+	}
+	if openedURL != "https://github.com/BitterG/GBFR-LobbyBrowser/releases/tag/v1.2.0" {
+		t.Fatalf("openedURL = %q, want v1.2.0 release URL", openedURL)
+	}
+
+	// 2. Same version v1.0.0 -> up-to-date message, no 前往下载 button.
+	mu.Lock()
+	nextInfo = &ReleaseInfo{TagName: "v1.0.0", HTMLURL: DefaultReleasesURL}
+	nextErr = nil
+	mu.Unlock()
+	if err := tester.Click("检测更新"); err != nil {
+		t.Fatalf("click 检测更新 (up-to-date) failed: %v", err)
+	}
+	waitCheck("up_to_date")
+	if !tester.HasText("当前已是最新版本（v1.0.0）") {
+		t.Fatalf("expected up-to-date text, texts=%v", tester.Texts())
+	}
+	if tester.HasText("前往下载") {
+		t.Fatalf("did not expect 前往下载 when already up to date")
+	}
+
+	// 3. No releases published yet -> clean up-to-date notice.
+	mu.Lock()
+	nextInfo = &ReleaseInfo{NoReleases: true, HTMLURL: DefaultReleasesURL}
+	nextErr = nil
+	mu.Unlock()
+	if err := tester.Click("检测更新"); err != nil {
+		t.Fatalf("click 检测更新 (no releases) failed: %v", err)
+	}
+	waitCheck("no_releases")
+	if !tester.HasText("当前已是最新版本（v1.0.0，暂无已发布的 Release）") {
+		t.Fatalf("expected no-releases notice, texts=%v", tester.Texts())
+	}
+
+	// 4. Network error -> shows error text + 打开 Releases fallback button.
+	mu.Lock()
+	nextInfo = nil
+	nextErr = errors.New("network timeout")
+	mu.Unlock()
+	if err := tester.Click("检测更新"); err != nil {
+		t.Fatalf("click 检测更新 (error) failed: %v", err)
+	}
+	waitCheck("error")
+	if !tester.HasText("检测失败：network timeout") {
+		t.Fatalf("expected error text, texts=%v", tester.Texts())
+	}
+	openedURL = ""
+	if err := tester.Click("打开 Releases"); err != nil {
+		t.Fatalf("click 打开 Releases failed: %v", err)
+	}
+	if openedURL != DefaultReleasesURL {
+		t.Fatalf("openedURL = %q, want %q", openedURL, DefaultReleasesURL)
 	}
 }
