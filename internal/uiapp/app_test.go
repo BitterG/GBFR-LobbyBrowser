@@ -2,8 +2,11 @@ package uiapp
 
 import (
 	"context"
+	"errors"
 	"math"
+	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +24,8 @@ type mockBridge struct {
 	ready        bool
 	joined       chan string
 	joinedTarget chan JoinTarget
+	joinTimeout  chan time.Duration
+	joinErr      error
 }
 
 func (m *mockBridge) CheckHealth(_ context.Context) (*gamejoin.HealthStatus, error) {
@@ -30,25 +35,33 @@ func (m *mockBridge) CheckHealth(_ context.Context) (*gamejoin.HealthStatus, err
 func (m *mockBridge) JoinSession(_ context.Context, sessionID string) error {
 	m.mu.Lock()
 	ch := m.joined
+	err := m.joinErr
 	m.mu.Unlock()
 	if ch != nil {
 		ch <- sessionID
 	}
-	return nil
+	return err
 }
 
-func (m *mockBridge) JoinLobby(_ context.Context, target JoinTarget) error {
+func (m *mockBridge) JoinLobby(ctx context.Context, target JoinTarget) error {
 	m.mu.Lock()
 	ch := m.joined
 	tch := m.joinedTarget
+	dch := m.joinTimeout
+	err := m.joinErr
 	m.mu.Unlock()
+	if dch != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			dch <- time.Until(dl)
+		}
+	}
 	if ch != nil {
 		ch <- target.SessionID
 	}
 	if tch != nil {
 		tch <- target
 	}
-	return nil
+	return err
 }
 
 type mockPartyMonitor struct {
@@ -182,8 +195,9 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	var copied string
 	bridge := &mockBridge{
 		ready:        true,
-		joined:       make(chan string, 1),
-		joinedTarget: make(chan JoinTarget, 1),
+		joined:       make(chan string, 2),
+		joinedTarget: make(chan JoinTarget, 2),
+		joinTimeout:  make(chan time.Duration, 2),
 	}
 	app := NewAppState(AppOptions{
 		Bridge:       bridge,
@@ -195,19 +209,19 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	app.SetBridgeReady(true)
 	app.SetLobbies(sampleLobbies(), 293)
 
-	if len(app.viewLobbies) != 1 || app.viewLobbies[0].SessionID != "AAAABBBBCCCCDDDD" {
-		t.Fatalf("expected only unlocked free lobby by default, got %+v", app.viewLobbies)
+	if len(app.viewLobbies) != 2 || app.viewLobbies[0].SessionID != "AAAABBBBCCCCDDDD" {
+		t.Fatalf("expected unlocked free lobby plus quest-match lobby by default, got %+v", app.viewLobbies)
 	}
 
 	tester := ui.NewTester(app.View, 1260, 760)
 	if !tester.HasText("联机大厅搜索器") {
 		t.Fatalf("expected header title to render")
 	}
-	if tester.HasText("任务匹配") || tester.HasText("隐藏的任务匹配") {
-		t.Fatalf("expected quest-match category and lobbies to be hidden")
+	if !tester.HasText("任务匹配") {
+		t.Fatalf("expected quest-match category pill / filter in UI")
 	}
-	if !tester.HasText("仅自由大厅") {
-		t.Fatalf("expected free-lobby-only pill in filter bar")
+	if !tester.HasText("全部房间") || !tester.HasText("自由大厅") {
+		t.Fatalf("expected room mode segmented filter in filter bar")
 	}
 	if !tester.HasText("进程内直连已就绪") {
 		t.Fatalf("expected ready bridge badge in header")
@@ -241,34 +255,96 @@ func TestAppViewFiltersJoinAndCopy(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatalf("timed out waiting for bridge.JoinLobby")
 	}
+	select {
+	case d := <-bridge.joinTimeout:
+		if d <= 0 || d > 5*time.Second {
+			t.Fatalf("expected ~3s timeout for free lobby join, got %v", d)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for free lobby join timeout")
+	}
+	if tester.HasText("仅查看") {
+		t.Fatalf("quest-match lobbies should allow one-click join, not show 仅查看")
+	}
 
-	// Verify quest-match join guard blocks joining even if invoked directly
+	// Switch room mode segmented filter to 任务匹配 and verify quest-match join works end-to-end.
+	segQuest, ok := tester.AccessByRole(ui.RoleRadio, "任务匹配")
+	if !ok {
+		t.Fatalf("expected RoleRadio for 任务匹配")
+	}
+	tester.ClickAt(segQuest.Bounds.X+segQuest.Bounds.W/2, segQuest.Bounds.Y+segQuest.Bounds.H/2)
+	tester.Frame()
+	if len(app.viewLobbies) != 1 || !app.viewLobbies[0].IsQuestMatch {
+		t.Fatalf("expected only quest-match lobby when filtered to 任务匹配, got %+v", app.viewLobbies)
+	}
+	app.selectedIdx = 0
+	tester.Frame()
+	if !tester.HasText("直接加入房间") {
+		t.Fatalf("expected footer primary button 直接加入房间 for selected quest-match lobby")
+	}
+
 	copied = ""
-	ui.NewTester(func(c *ui.Context) {
-		app.joinLobby(c, sampleLobbies()[2])
-	}, 400, 200).Frame()
+	select {
+	case <-bridge.joined:
+	default:
+	}
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click quest-match join button failed: %v", err)
+	}
 	if copied != "" {
-		t.Fatalf("expected quest-match join guard to block copy/join, got copied=%q", copied)
+		t.Fatalf("quest-match join should not overwrite clipboard with session ID, got %q", copied)
 	}
 	select {
-	case unexpected := <-bridge.joinedTarget:
-		t.Fatalf("expected quest-match lobby join to be blocked, got %+v", unexpected)
-	case <-time.After(80 * time.Millisecond):
+	case target := <-bridge.joinedTarget:
+		if !target.IsQuestMatch || target.LobbyID != "lobby-quest-hidden" ||
+			target.ConnectionString != "conn-quest-hidden" || target.QuestID != 4240148 {
+			t.Fatalf("unexpected quest-match joined target = %+v", target)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for quest-match bridge.JoinLobby")
+	}
+	select {
+	case d := <-bridge.joinTimeout:
+		if d < 20*time.Second || d > 26*time.Second {
+			t.Fatalf("expected ~25s timeout for quest-match join, got %v", d)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for quest-match join timeout")
 	}
 
-	// Toggle off "仅可加入(未锁)" to reveal locked PS5 free lobby (quest-match remains hidden)
+	segFree, ok := tester.AccessByRole(ui.RoleRadio, "自由大厅")
+	if !ok {
+		t.Fatalf("expected RoleRadio for 自由大厅")
+	}
+	tester.ClickAt(segFree.Bounds.X+segFree.Bounds.W/2, segFree.Bounds.Y+segFree.Bounds.H/2)
+	tester.Frame()
+	if len(app.viewLobbies) != 1 || app.viewLobbies[0].IsQuestMatch {
+		t.Fatalf("expected only free lobby when filtered to 自由大厅, got %+v", app.viewLobbies)
+	}
+
+	segAll, ok := tester.AccessByRole(ui.RoleRadio, "全部房间")
+	if !ok {
+		t.Fatalf("expected RoleRadio for 全部房间")
+	}
+	tester.ClickAt(segAll.Bounds.X+segAll.Bounds.W/2, segAll.Bounds.Y+segAll.Bounds.H/2)
+	tester.Frame()
+	if len(app.viewLobbies) != 2 {
+		t.Fatalf("expected 2 unlocked lobbies when filtered back to 全部房间, got %+v", app.viewLobbies)
+	}
+
+	// Toggle off "仅可加入(未锁)" to reveal locked PS5 free lobby as well
 	if err := tester.Click("仅可加入(未锁)"); err != nil {
 		t.Fatalf("click filter checkbox failed: %v", err)
 	}
 	tester.Frame()
-	if len(app.viewLobbies) != 2 {
-		t.Fatalf("expected 2 free lobbies after unlocking filter, got %d", len(app.viewLobbies))
+	if len(app.viewLobbies) != 3 {
+		t.Fatalf("expected 3 lobbies after unlocking filter, got %d", len(app.viewLobbies))
 	}
 	if !tester.HasText("Djeeta") {
 		t.Fatalf("expected PS5 host Djeeta to appear")
 	}
-	if tester.HasText("Katalina") || tester.HasText("隐藏的任务匹配") {
-		t.Fatalf("expected quest-match lobby to stay hidden even when unlocked filter is disabled")
+	if !tester.HasText("Katalina") {
+		t.Fatalf("expected quest-match host Katalina to stay visible")
 	}
 
 	// Cooldown banner should show and preserve existing lobbies
@@ -490,6 +566,12 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 	if !tester.HasText("GBFR 网络监控") || !tester.HasText("未加载插件") {
 		t.Fatalf("expected plugin_unready state to render")
 	}
+	if !tester.HasText(`plugin\xinput9_1_0.dll`) {
+		t.Fatalf("expected plugin_unready hint to reference plugin\\xinput9_1_0.dll")
+	}
+	if tester.HasText("gbfr_join_bridge.dll") {
+		t.Fatalf("unexpected stale reference to gbfr_join_bridge.dll")
+	}
 
 	// 2. not_in_room
 	app.SetPartySnapshot(&PartySnapshot{
@@ -504,7 +586,44 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 		t.Fatalf("expected not_in_room state to render")
 	}
 
-	// 3. connected with relay & direct peers
+	// 2b. connected with only local endpoint (0 remote peers)
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       true,
+		ConnectionState: "connected",
+		Region:          "japaneast",
+		RelayRTTMs:      35,
+		LocalEntityID:   "LOCAL001",
+		Peers: []PartyPeer{
+			{
+				Local:           true,
+				EntityID:        "LOCAL001",
+				Name:            "",
+				UniqueID:        1,
+				RTTMs:           -1,
+				ConnectionState: "connecting",
+				IsRelay:         false,
+				ConnectionType:  "unknown",
+			},
+		},
+	})
+	tester.Frame()
+	for _, expected := range []string{
+		"本机玩家 (本机)",
+		"本机",
+		"本地端点",
+		"等待其他联机成员接入…",
+	} {
+		if !tester.HasText(expected) {
+			t.Fatalf("expected local-only overlay text %q", expected)
+		}
+	}
+	if tester.HasText("-1 ms") || tester.HasText("未知") {
+		t.Fatalf("local-only overlay must not render -1 ms or 未知")
+	}
+
+	// 3. connected with local + relay & direct peers
 	app.SetPartySnapshot(&PartySnapshot{
 		OK:              true,
 		PartyHooked:     true,
@@ -515,8 +634,20 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 		LocalEntityID:   "LOCAL001",
 		Peers: []PartyPeer{
 			{
+				Local:           true,
+				EntityID:        "LOCAL001",
+				Name:            "苦瓜",
+				Platform:        "Steam",
+				UniqueID:        1,
+				RTTMs:           -1,
+				ConnectionState: "connecting",
+				IsRelay:         false,
+				ConnectionType:  "unknown",
+			},
+			{
 				EntityID:        "5678EF01",
 				Name:            "Vane",
+				Platform:        "Steam",
 				UniqueID:        2,
 				RTTMs:           68,
 				ConnectionState: "connected",
@@ -532,6 +663,16 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 				IsRelay:         false,
 				ConnectionType:  "direct",
 			},
+			{
+				EntityID:        "0123456789ABCDEF",
+				Name:            "",
+				Platform:        "PS5",
+				UniqueID:        4,
+				RTTMs:           55,
+				ConnectionState: "connected",
+				IsRelay:         false,
+				ConnectionType:  "direct",
+			},
 		},
 	})
 	tester.Frame()
@@ -540,17 +681,24 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 		"已连接",
 		"日本东部 (japaneast)",
 		"42 ms",
-		"Vane #2",
+		"苦瓜 [Steam] (本机)",
+		"本地端点",
+		"Vane [Steam] #2",
 		"68 ms",
 		"Azure 中继",
 		"ABCD1234 #3",
 		"24 ms",
 		"直连 P2P",
+		"01234567… [PS5] #4",
+		"55 ms",
 		"85%",
 	} {
 		if !tester.HasText(expected) {
 			t.Fatalf("expected connected overlay text %q", expected)
 		}
+	}
+	if tester.HasText("等待其他联机成员接入…") {
+		t.Fatalf("did not expect waiting hint when remote peers are present")
 	}
 
 	// Quick opacity - / + buttons
@@ -576,5 +724,216 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 	}
 	if app.Settings().OverlayEnabled {
 		t.Fatalf("expected OverlayEnabled=false after clicking ×")
+	}
+}
+
+func TestQuestMatchJoinValidationAndErrorFormatting(t *testing.T) {
+	bridge := &mockBridge{
+		ready:        true,
+		joined:       make(chan string, 2),
+		joinedTarget: make(chan JoinTarget, 2),
+		joinTimeout:  make(chan time.Duration, 2),
+	}
+	app := NewAppState(AppOptions{
+		Bridge:       bridge,
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+
+	// Missing connection_string on quest match must not invoke bridge.JoinLobby.
+	badQuest := sampleLobbies()[2]
+	badQuest.ConnectionString = ""
+	badTester := ui.NewTester(func(c *ui.Context) {
+		app.joinLobby(c, badQuest)
+	}, 400, 200)
+	badTester.Frame()
+	if !badTester.HasText("该任务房间缺少加入凭据 (lobby_id / connection_string)") {
+		t.Fatalf("expected missing credentials toast for quest match without connection_string")
+	}
+	select {
+	case unexpected := <-bridge.joinedTarget:
+		t.Fatalf("expected missing connection_string quest join to be rejected locally, got %+v", unexpected)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Missing lobby_id on quest match must also be rejected locally.
+	badQuest2 := sampleLobbies()[2]
+	badQuest2.LobbyID = ""
+	badTester2 := ui.NewTester(func(c *ui.Context) {
+		app.joinLobby(c, badQuest2)
+	}, 400, 200)
+	badTester2.Frame()
+	if !badTester2.HasText("该任务房间缺少加入凭据 (lobby_id / connection_string)") {
+		t.Fatalf("expected missing credentials toast for quest match without lobby_id")
+	}
+	select {
+	case unexpected := <-bridge.joinedTarget:
+		t.Fatalf("expected missing lobby_id quest join to be rejected locally, got %+v", unexpected)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Nil bridge on quest match must show clear plugin-missing toast.
+	noBridgeApp := NewAppState(AppOptions{
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer noBridgeApp.Shutdown()
+	noBridgeTester := ui.NewTester(func(c *ui.Context) {
+		noBridgeApp.joinLobby(c, sampleLobbies()[2])
+	}, 400, 200)
+	noBridgeTester.Frame()
+	if !noBridgeTester.HasText("未检测到游戏内插件，无法一键加入任务匹配房间") {
+		t.Fatalf("expected nil-bridge toast for quest-match join")
+	}
+
+	// Valid quest-match join shows start toast with quest name and dispatches target.
+	startTester := ui.NewTester(func(c *ui.Context) {
+		app.joinLobby(c, sampleLobbies()[2])
+	}, 400, 200)
+	startTester.Frame()
+	if !startTester.HasText("正在请求游戏内加入任务房间 隐藏的任务匹配…") {
+		t.Fatalf("expected quest-match join start toast")
+	}
+	select {
+	case target := <-bridge.joinedTarget:
+		if !target.IsQuestMatch || target.LobbyID != "lobby-quest-hidden" {
+			t.Fatalf("unexpected dispatched quest target: %+v", target)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for valid quest-match join dispatch")
+	}
+
+	questTarget := JoinTarget{IsQuestMatch: true, QuestID: 4240148}
+	cases := []struct {
+		code string
+		want string
+	}{
+		{"not_in_town", "请先进入城镇"},
+		{"already_in_online_session", "已在联机大厅或联机房间中"},
+		{"matchmaking_busy", "正在匹配或进房中"},
+		{"quest_match_active", "已有任务匹配正在进行"},
+		{"dialog_or_party_busy", "关闭游戏内对话/联机弹窗"},
+		{"hooks_unavailable", "任务匹配钩子未就绪"},
+		{"missing_target", "缺少加入凭据"},
+		{"invalid_quest_id", "有效的任务 ID"},
+		{"quest_requirements_not_met", "不满足该任务的承接条件"},
+		{"hud_unavailable", "任务准备 HUD 未就绪"},
+		{"hud_not_ready", "任务准备界面暂未就绪"},
+		{"hud_wait_aborted", "等待任务准备界面时被中断"},
+		{"hud_confirm_blocked", "对话/弹窗或输入锁定阻挡"},
+		{"accept_quest_failed", "自动承接任务失败"},
+		{"fsm_enter_failed", "无法进入任务匹配流程"},
+		{"quest_join_timeout", "超时"},
+	}
+	for _, tc := range cases {
+		msg := formatBridgeJoinError(&gamejoin.BridgeError{StatusCode: http.StatusConflict, Code: tc.code}, questTarget)
+		if !strings.Contains(msg, tc.want) {
+			t.Fatalf("code=%q formatted=%q, want substring %q", tc.code, msg, tc.want)
+		}
+	}
+
+	abortedMsg := formatBridgeJoinError(&gamejoin.BridgeError{
+		StatusCode: http.StatusConflict,
+		Code:       "quest_join_aborted",
+		FSMResult:  2,
+		LobbyErr:   7,
+	}, questTarget)
+	if !strings.Contains(abortedMsg, "fsm=2") || !strings.Contains(abortedMsg, "err=7") {
+		t.Fatalf("expected aborted message to include fsm/err details, got %q", abortedMsg)
+	}
+
+	freeErr := formatBridgeJoinError(errors.New("boom"), JoinTarget{IsQuestMatch: false, SessionID: "ABC"})
+	if !strings.Contains(freeErr, "已复制会话 ID 备用") {
+		t.Fatalf("expected free-lobby fallback message, got %q", freeErr)
+	}
+
+	// Verify post-join completion toasts and side effects for quest-match rooms.
+	focused := false
+	openedURL := ""
+	resApp := NewAppState(AppOptions{
+		FocusGame:    func() bool { focused = true; return true },
+		OpenURL:      func(u string) error { openedURL = u; return nil },
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer resApp.Shutdown()
+
+	resApp.applyJoinResult(questTarget, "9999888877776666", "隐藏的任务匹配", nil)
+	if !resApp.bridgeReady || !focused || resApp.pendingToast != "已加入任务匹配房间 (隐藏的任务匹配)" {
+		t.Fatalf("unexpected quest success state: ready=%v focused=%v toast=%q",
+			resApp.bridgeReady, focused, resApp.pendingToast)
+	}
+
+	resApp.applyJoinResult(questTarget, "9999888877776666", "隐藏的任务匹配", gamejoin.ErrBridgeUnavailable)
+	if resApp.bridgeReady || openedURL != "" || resApp.pendingToast != "未检测到游戏内插件，无法一键加入任务匹配房间" {
+		t.Fatalf("unexpected quest unavailable state: ready=%v openedURL=%q toast=%q",
+			resApp.bridgeReady, openedURL, resApp.pendingToast)
+	}
+
+	resApp.applyJoinResult(questTarget, "9999888877776666", "隐藏的任务匹配", &gamejoin.BridgeError{
+		StatusCode: http.StatusConflict,
+		Code:       "not_in_town",
+	})
+	if !strings.Contains(resApp.pendingToast, "请先进入城镇") {
+		t.Fatalf("unexpected quest BridgeError toast: %q", resApp.pendingToast)
+	}
+}
+
+func TestFormatPeerLabelAndPlatform(t *testing.T) {
+	cases := []struct {
+		name string
+		peer PartyPeer
+		want string
+	}{
+		{
+			name: "local_named_with_platform",
+			peer: PartyPeer{Local: true, Name: "苦瓜", Platform: "Steam", UniqueID: 1},
+			want: "苦瓜 [Steam] (本机)",
+		},
+		{
+			name: "local_unnamed",
+			peer: PartyPeer{Local: true, EntityID: "LOCAL1234567890", UniqueID: 1},
+			want: "本机玩家 (本机)",
+		},
+		{
+			name: "remote_named_with_platform",
+			peer: PartyPeer{Name: "苦瓜", Platform: "Steam", UniqueID: 2},
+			want: "苦瓜 [Steam] #2",
+		},
+		{
+			name: "remote_numeric_platform",
+			peer: PartyPeer{Name: "Djeeta", Platform: "3", UniqueID: 4},
+			want: "Djeeta [PS5] #4",
+		},
+		{
+			name: "remote_playstation4_platform",
+			peer: PartyPeer{Name: "Rackam", Platform: "PlayStation4", UniqueID: 7},
+			want: "Rackam [PS4] #7",
+		},
+		{
+			name: "remote_playstation5_platform",
+			peer: PartyPeer{Name: "Io", Platform: "PlayStation5", UniqueID: 8},
+			want: "Io [PS5] #8",
+		},
+		{
+			name: "remote_switch2_platform",
+			peer: PartyPeer{Name: "Eugen", Platform: "Switch2", UniqueID: 9},
+			want: "Eugen [Switch2] #9",
+		},
+		{
+			name: "remote_long_entity_id",
+			peer: PartyPeer{EntityID: "0123456789ABCDEF", UniqueID: 5},
+			want: "01234567… #5",
+		},
+		{
+			name: "remote_empty_fallback",
+			peer: PartyPeer{UniqueID: 6},
+			want: "玩家 #6",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatPeerLabel(tc.peer); got != tc.want {
+				t.Fatalf("formatPeerLabel(%+v) = %q, want %q", tc.peer, got, tc.want)
+			}
+		})
 	}
 }

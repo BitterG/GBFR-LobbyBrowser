@@ -306,7 +306,7 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 	if snap == nil || !snap.OK || !snap.PartyHooked || snap.ConnectionState == "plugin_unready" {
 		ui.Column(c).Grow(1).Center().Padding(14, 16).Gap(6).Children(func() {
 			ui.Text(c, "未加载插件").FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
-			ui.Text(c, "请先启动游戏并加载 plugin\\gbfr_join_bridge.dll").
+			ui.Text(c, "请先启动游戏并加载 plugin\\xinput9_1_0.dll").
 				FontSize(a.fontSize(-1)).TextColor(ColSilver)
 		})
 		return
@@ -314,7 +314,7 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 	if !snap.InNetwork || snap.ConnectionState == "not_in_room" {
 		ui.Column(c).Grow(1).Center().Padding(14, 16).Gap(6).Children(func() {
 			ui.Text(c, "当前未在联机房间中").FontSize(a.fontSize(0)).Bold().TextColor(ColIvory)
-			ui.Text(c, "加入大厅或任务匹配房间后，将实时显示中继与成员延迟").
+			ui.Text(c, "加入自由大厅或进入任务房间后，将实时显示中继与成员延迟").
 				FontSize(a.fontSize(-1)).TextColor(ColSilver)
 		})
 		return
@@ -326,6 +326,13 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 				FontSize(a.fontSize(-1)).TextColor(ColSilver)
 		})
 		return
+	}
+
+	remoteCount := 0
+	for _, peer := range snap.Peers {
+		if !peer.Local {
+			remoteCount++
+		}
 	}
 
 	ui.Column(c).Grow(1).Children(func() {
@@ -347,16 +354,11 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 						ui.Text(c, formatPeerLabel(peer)).
 							FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine().Grow(1)
 
-						rttText := "—"
-						rttCol := ColSilver
-						if peer.RTTMs >= 0 {
-							rttText = fmt.Sprintf("%d ms", peer.RTTMs)
-							rttCol = latencyColor(peer.RTTMs)
-						}
+						rttText, rttCol := peerLatencyDisplay(peer)
 						ui.Text(c, rttText).
 							FontSize(a.fontSize(-1)).Bold().TextColor(rttCol).SingleLine().Width(64 * a.fontScale())
 
-						peerStateText, peerStateCol := peerConnectionLabel(peer.ConnectionState)
+						peerStateText, peerStateCol := peerConnectionStatus(peer, snap.ConnectionState)
 						ui.Text(c, peerStateText).
 							FontSize(a.fontSize(-1)).TextColor(peerStateCol).SingleLine().Width(70 * a.fontScale())
 
@@ -364,6 +366,13 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 							badgeText, badgeBg, badgeFg := transportBadge(peer)
 							pillScaled(c, badgeText, badgeBg, badgeFg, a.fontSize(-2))
 						})
+					})
+				}
+
+				if remoteCount == 0 {
+					ui.Column(c).Center().Padding(10, 12).Children(func() {
+						ui.Text(c, "等待其他联机成员接入…").
+							FontSize(a.fontSize(-1)).TextColor(ColSilver)
 					})
 				}
 			})
@@ -408,6 +417,26 @@ func latencyColor(ms int) ui.Color {
 	}
 }
 
+func peerLatencyDisplay(peer PartyPeer) (string, ui.Color) {
+	if peer.Local {
+		return "本机", ColSilver
+	}
+	if peer.RTTMs >= 0 {
+		return fmt.Sprintf("%d ms", peer.RTTMs), latencyColor(peer.RTTMs)
+	}
+	return "—", ColSilver
+}
+
+func peerConnectionStatus(peer PartyPeer, netState string) (string, ui.Color) {
+	if peer.Local {
+		if strings.EqualFold(strings.TrimSpace(netState), "connecting") {
+			return "连接中", ColPassText
+		}
+		return "已连接", ColOpenText
+	}
+	return peerConnectionLabel(peer.ConnectionState)
+}
+
 func peerConnectionLabel(state string) (string, ui.Color) {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "connected":
@@ -420,6 +449,9 @@ func peerConnectionLabel(state string) (string, ui.Color) {
 }
 
 func transportBadge(peer PartyPeer) (string, ui.Color, ui.Color) {
+	if peer.Local {
+		return "本地端点", ColTypeQuestBg, ColIvory
+	}
 	ct := strings.ToLower(strings.TrimSpace(peer.ConnectionType))
 	if peer.IsRelay || ct == "relay" {
 		return "Azure 中继", ColSteamBg, ColAzure
@@ -430,15 +462,58 @@ func transportBadge(peer PartyPeer) (string, ui.Color, ui.Color) {
 	return "未知", ColPanelBg, ColSilver
 }
 
+func formatPeerPlatform(platform string) string {
+	p := strings.TrimSpace(platform)
+	switch strings.ToLower(p) {
+	case "":
+		return ""
+	case "1", "steam":
+		return "Steam"
+	case "2", "ps4", "playstation4":
+		return "PS4"
+	case "3", "ps5", "playstation5":
+		return "PS5"
+	case "switch2":
+		return "Switch2"
+	default:
+		return p
+	}
+}
+
+func shortenEntityID(eid string) string {
+	runes := []rune(strings.TrimSpace(eid))
+	if len(runes) <= 10 {
+		return string(runes)
+	}
+	return string(runes[:8]) + "…"
+}
+
 func formatPeerLabel(peer PartyPeer) string {
 	name := strings.TrimSpace(peer.Name)
-	eid := strings.TrimSpace(peer.EntityID)
+	platform := formatPeerPlatform(peer.Platform)
+	if peer.Local {
+		base := name
+		if base == "" {
+			base = "本机玩家"
+		}
+		if platform != "" {
+			return fmt.Sprintf("%s [%s] (本机)", base, platform)
+		}
+		return fmt.Sprintf("%s (本机)", base)
+	}
+
+	eid := shortenEntityID(peer.EntityID)
+	var base string
 	switch {
 	case name != "":
-		return fmt.Sprintf("%s #%d", name, peer.UniqueID)
+		base = name
 	case eid != "":
-		return fmt.Sprintf("%s #%d", eid, peer.UniqueID)
+		base = eid
 	default:
-		return fmt.Sprintf("玩家 #%d", peer.UniqueID)
+		base = "玩家"
 	}
+	if platform != "" {
+		return fmt.Sprintf("%s [%s] #%d", base, platform, peer.UniqueID)
+	}
+	return fmt.Sprintf("%s #%d", base, peer.UniqueID)
 }

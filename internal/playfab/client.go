@@ -25,6 +25,7 @@ type Lobby struct {
 	LobbyID          string
 	SessionID        string
 	ConnectionString string
+	SearchData       map[string]string
 	CurrentPlayers   int
 	MaxPlayers       int
 	MembershipLock   string
@@ -460,6 +461,7 @@ func ParseRawLobby(raw rawLobby) Lobby {
 		LobbyID:          raw.LobbyID,
 		SessionID:        sd["string_key2"],
 		ConnectionString: raw.ConnectionString,
+		SearchData:       sd,
 		CurrentPlayers:   raw.CurrentPlayers,
 		MaxPlayers:       raw.MaxPlayers,
 		MembershipLock:   raw.MembershipLock,

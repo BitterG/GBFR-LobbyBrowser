@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -117,6 +118,7 @@ func (b *bridgeAdapter) JoinLobby(ctx context.Context, target uiapp.JoinTarget) 
 		ConnectionString: target.ConnectionString,
 		LobbyID:          target.LobbyID,
 		IsQuestMatch:     target.IsQuestMatch,
+		QuestID:          target.QuestID,
 	})
 }
 
@@ -128,8 +130,10 @@ func (b *bridgeAdapter) GetPartyStatus(ctx context.Context) (*uiapp.PartySnapsho
 	peers := make([]uiapp.PartyPeer, 0, len(st.Peers))
 	for _, p := range st.Peers {
 		peers = append(peers, uiapp.PartyPeer{
+			Local:           p.Local,
 			EntityID:        p.EntityID,
 			Name:            p.Name,
+			Platform:        p.Platform,
 			UniqueID:        p.UniqueID,
 			RTTMs:           p.RTTMs,
 			ConnectionState: p.ConnectionState,
@@ -157,8 +161,8 @@ func runBridgeCheck() error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Bridge reachable at %s: ok=%v ready=%v has_hook=%v cb_id=0x%X\n",
-		client.BaseURL(), st.OK, st.Ready, st.HasHook, st.CbID)
+	fmt.Printf("Bridge reachable at %s: ok=%v ready=%v has_hook=%v has_quest_hook=%v has_qm_hooks=%v qm_pin=%v build=%s cb_id=0x%X\n",
+		client.BaseURL(), st.OK, st.Ready, st.HasHook, st.HasQuestHook, st.HasQMHooks, st.QMPin, st.Build, st.CbID)
 	return nil
 }
 
@@ -204,6 +208,16 @@ func runProbe(steamClient *steam.Client) error {
 		fmt.Printf("[%02d] [%s][%s] %-22s | %-9s | %d/%d | %-5s | %-14s | ID=%s\n",
 			i+1, mode, lock, lb.QuestName, lb.DifficultyLabel,
 			lb.CurrentPlayers, lb.MaxPlayers, lb.PlatformLabel, lb.LeaderName, lb.SessionID)
+		if lb.IsQuestMatch {
+			keys := make([]string, 0, len(lb.SearchData))
+			for k := range lb.SearchData {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				fmt.Printf("      %-14s = %s\n", k, lb.SearchData[k])
+			}
+		}
 	}
 	return nil
 }

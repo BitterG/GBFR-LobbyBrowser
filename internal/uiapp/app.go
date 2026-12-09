@@ -32,6 +32,7 @@ type JoinTarget struct {
 	ConnectionString string
 	LobbyID          string
 	IsQuestMatch     bool
+	QuestID          int
 }
 
 // JoinBridge dispatches an in-game join request to the running GBFR companion plugin.
@@ -45,10 +46,12 @@ type LobbyJoiner interface {
 	JoinLobby(ctx context.Context, target JoinTarget) error
 }
 
-// PartyPeer describes a remote peer in the active PlayFab Party network.
+// PartyPeer describes an endpoint in the active PlayFab Party network.
 type PartyPeer struct {
+	Local           bool
 	EntityID        string
 	Name            string
+	Platform        string
 	UniqueID        uint16
 	RTTMs           int
 	ConnectionState string
@@ -189,7 +192,7 @@ func NewAppState(opts AppOptions) *AppState {
 		settings:       settings,
 		saveSettings:   saveFn,
 		titleID:        titleID,
-		roomMode:       2, // 隐藏任务匹配，仅查询并显示自由大厅
+		roomMode:       0, // 默认显示全部房间（含任务匹配）
 		platSteam:      true,
 		platPS5:        true,
 		platPS4:        true,
@@ -402,7 +405,7 @@ func (a *AppState) Refresh() {
 	}
 
 	opts := playfab.QueryOptions{
-		RoomMode:       2, // 仅拉取自由大厅 (number_key9 eq 0)，隐藏任务匹配分类
+		RoomMode:       a.roomMode,
 		OnlyUnlocked:   a.onlyUnlocked,
 		OnlyNoPassword: a.onlyNoPassword,
 		HideFull:       a.hideFull,
@@ -457,7 +460,10 @@ func (a *AppState) ApplyFilters() {
 	out := make([]playfab.Lobby, 0, len(a.allLobbies))
 
 	for _, lb := range a.allLobbies {
-		if lb.IsQuestMatch {
+		if a.roomMode == 1 && !lb.IsQuestMatch {
+			continue
+		}
+		if a.roomMode == 2 && lb.IsQuestMatch {
 			continue
 		}
 		if a.onlyUnlocked && (lb.IsLocked || lb.InProgress) {
@@ -715,7 +721,9 @@ func (a *AppState) renderBridgePill(c *ui.Context) {
 
 func (a *AppState) renderFilters(c *ui.Context) {
 	ui.Row(c).Background(ColPanelBg).Padding(8, 18).Gap(14).Wrap().AlignItems(ui.Center).Children(func() {
-		pillScaled(c, "仅自由大厅", ColTypeFreeBg, ColTypeFreeText, a.fontSize(-1))
+		if ui.Segmented(c, &a.roomMode, "全部房间", "任务匹配", "自由大厅").Label("房间类型").Changed() {
+			a.ApplyFilters()
+		}
 
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "平台:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
@@ -892,7 +900,7 @@ func (a *AppState) renderFooter(c *ui.Context) {
 				a.copySession(c, lb)
 			}
 		} else {
-			ui.Text(c, "提示：在游戏内加载 plugin\\gbfr_join_bridge.dll 后，点击「加入」或双击房间即可直接在游戏进程内进房（未加载时自动复制会话 ID 并切回游戏）").
+			ui.Text(c, "提示：在游戏内加载 plugin\\xinput9_1_0.dll 后，点击「加入」或双击房间即可直接在游戏进程内进入自由大厅或任务匹配房间").
 				FontSize(a.fontSize(-1)).TextColor(ColSilver).Grow(1)
 		}
 	})
@@ -911,19 +919,26 @@ func (a *AppState) copySession(c *ui.Context, lb playfab.Lobby) {
 
 func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 	if lb.IsQuestMatch {
-		c.Toast("任务匹配房间暂不支持直接加入")
-		return
-	}
-	if lb.SessionID == "" && lb.ConnectionString == "" {
-		c.Toast("该房间没有可用的会话 ID")
-		return
-	}
-	if lb.SessionID != "" && a.copyFn != nil {
-		a.copyFn(lb.SessionID)
-	}
-	if a.bridge == nil {
-		c.Toast("已复制会话 ID: " + lb.SessionID)
-		return
+		if strings.TrimSpace(lb.LobbyID) == "" || strings.TrimSpace(lb.ConnectionString) == "" {
+			c.Toast("该任务房间缺少加入凭据 (lobby_id / connection_string)")
+			return
+		}
+		if a.bridge == nil {
+			c.Toast("未检测到游戏内插件，无法一键加入任务匹配房间")
+			return
+		}
+	} else {
+		if lb.SessionID == "" && lb.ConnectionString == "" && lb.LobbyID == "" {
+			c.Toast("该房间没有可用的会话 ID")
+			return
+		}
+		if lb.SessionID != "" && a.copyFn != nil {
+			a.copyFn(lb.SessionID)
+		}
+		if a.bridge == nil {
+			c.Toast("已复制会话 ID: " + lb.SessionID)
+			return
+		}
 	}
 
 	target := JoinTarget{
@@ -931,19 +946,34 @@ func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 		ConnectionString: lb.ConnectionString,
 		LobbyID:          lb.LobbyID,
 		IsQuestMatch:     lb.IsQuestMatch,
+		QuestID:          lb.QuestID,
 	}
 	displayID := target.SessionID
 	if displayID == "" {
 		displayID = target.LobbyID
 	}
-	c.Toast("正在请求游戏内加入 " + displayID + "…")
+	questLabel := strings.TrimSpace(lb.QuestName)
+	if questLabel == "" {
+		questLabel = displayID
+	}
+	if target.IsQuestMatch {
+		c.Toast("正在请求游戏内加入任务房间 " + questLabel + "…")
+	} else {
+		c.Toast("正在请求游戏内加入 " + displayID + "…")
+	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		timeout := 3 * time.Second
+		if target.IsQuestMatch {
+			timeout = 25 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		var err error
 		if lj, ok := a.bridge.(LobbyJoiner); ok {
 			err = lj.JoinLobby(ctx, target)
+		} else if target.IsQuestMatch {
+			err = &gamejoin.BridgeError{Code: "hooks_unavailable"}
 		} else {
 			err = a.bridge.JoinSession(ctx, target.SessionID)
 		}
@@ -951,34 +981,100 @@ func (a *AppState) joinLobby(c *ui.Context, lb playfab.Lobby) {
 			return
 		}
 		mygo.RunOnMain(func() {
-			a.bridgeChecked = true
-			if err == nil {
-				a.bridgeReady = true
-				if a.focusGame != nil {
-					a.focusGame()
-				}
-				a.pendingToast = "已发送进程内加入请求 (" + displayID + ")"
-				a.invalidate()
-				return
-			}
-			if errors.Is(err, gamejoin.ErrBridgeUnavailable) {
-				a.bridgeReady = false
-				if a.focusGame != nil && a.focusGame() {
-					a.pendingToast = "未检测到游戏内插件，已复制会话 ID (" + displayID + ") 并切回游戏"
-				} else if a.openURL != nil && target.SessionID != "" {
-					uri := "steam://run/881020//+connect_lobby%20" + target.SessionID
-					_ = a.openURL(uri)
-					a.pendingToast = "游戏未运行，已复制会话 ID (" + displayID + ") 并尝试通过 Steam 启动"
-				} else {
-					a.pendingToast = "未检测到游戏内插件，已复制会话 ID: " + displayID
-				}
-				a.invalidate()
-				return
-			}
-			a.pendingToast = "进程内加入失败（已复制会话 ID 备用）: " + err.Error()
-			a.invalidate()
+			a.applyJoinResult(target, displayID, questLabel, err)
 		})
 	}()
+}
+
+func (a *AppState) applyJoinResult(target JoinTarget, displayID, questLabel string, err error) {
+	a.bridgeChecked = true
+	if err == nil {
+		a.bridgeReady = true
+		if a.focusGame != nil {
+			a.focusGame()
+		}
+		if target.IsQuestMatch {
+			a.pendingToast = "已加入任务匹配房间 (" + questLabel + ")"
+		} else {
+			a.pendingToast = "已发送进程内加入请求 (" + displayID + ")"
+		}
+		a.invalidate()
+		return
+	}
+	if errors.Is(err, gamejoin.ErrBridgeUnavailable) {
+		a.bridgeReady = false
+		if target.IsQuestMatch {
+			a.pendingToast = "未检测到游戏内插件，无法一键加入任务匹配房间"
+			a.invalidate()
+			return
+		}
+		if a.focusGame != nil && a.focusGame() {
+			a.pendingToast = "未检测到游戏内插件，已复制会话 ID (" + displayID + ") 并切回游戏"
+		} else if a.openURL != nil && target.SessionID != "" {
+			uri := "steam://run/881020//+connect_lobby%20" + target.SessionID
+			_ = a.openURL(uri)
+			a.pendingToast = "游戏未运行，已复制会话 ID (" + displayID + ") 并尝试通过 Steam 启动"
+		} else {
+			a.pendingToast = "未检测到游戏内插件，已复制会话 ID: " + displayID
+		}
+		a.invalidate()
+		return
+	}
+	a.pendingToast = formatBridgeJoinError(err, target)
+	a.invalidate()
+}
+
+func formatBridgeJoinError(err error, target JoinTarget) string {
+	var be *gamejoin.BridgeError
+	if errors.As(err, &be) {
+		switch be.Code {
+		case "not_in_town":
+			return "请先进入城镇后再加入任务房间"
+		case "already_in_online_session":
+			return "当前已在联机大厅或联机房间中，请先退出后再加入"
+		case "matchmaking_busy":
+			return "游戏正在匹配或进房中，请稍候再试"
+		case "quest_match_active":
+			return "当前已有任务匹配正在进行，请先取消后再试"
+		case "dialog_or_party_busy":
+			return "请先关闭游戏内对话/联机弹窗或等待队伍状态稳定"
+		case "hooks_unavailable":
+			return "游戏内任务匹配钩子未就绪，请等待加载完成或更新插件"
+		case "missing_target":
+			return "该任务房间缺少加入凭据 (lobby_id / connection_string)"
+		case "invalid_quest_id":
+			return "该任务房间缺少有效的任务 ID"
+		case "quest_requirements_not_met":
+			return "当前不满足该任务的承接条件（如未解锁或战力不足）"
+		case "hud_unavailable":
+			return "游戏内任务准备 HUD 未就绪，请先回到城镇自由行动状态再试"
+		case "hud_not_ready":
+			return "游戏内任务准备界面暂未就绪，请等待界面加载完成后再试"
+		case "hud_wait_aborted":
+			return "等待任务准备界面时被中断，请确认处于城镇且未打开其他菜单"
+		case "hud_confirm_blocked":
+			return "当前被对话/弹窗或输入锁定阻挡，请关闭游戏内菜单后再试"
+		case "accept_quest_failed":
+			return "游戏内自动承接任务失败，请确认处于城镇自由行动状态后重试"
+		case "fsm_enter_failed":
+			return "无法进入任务匹配流程，请确认处于城镇自由行动状态"
+		case "quest_join_timeout":
+			return "加入任务房间超时，请检查网络或确认房间仍有效"
+		case "quest_join_aborted":
+			if be.FSMResult != 0 || be.LobbyErr != 0 {
+				return fmt.Sprintf("加入任务房间失败，房间可能已满、已锁或已出发 (fsm=%d, err=%d)", be.FSMResult, be.LobbyErr)
+			}
+			return "加入任务房间失败，房间可能已满、已锁或已出发"
+		case "invalid session_id":
+			return "会话 ID 格式无效"
+		case "game callback not ready", "main thread dispatch timed out or callback unready":
+			return "游戏主线程回调未就绪，请等待游戏加载完成后重试"
+		}
+	}
+	if target.IsQuestMatch {
+		return "加入任务房间失败: " + err.Error()
+	}
+	return "进程内加入失败（已复制会话 ID 备用）: " + err.Error()
 }
 
 func pill(c *ui.Context, text string, bg, fg ui.Color) {

@@ -21,16 +21,76 @@ var ErrBridgeUnavailable = errors.New("未检测到游戏内直连插件 (127.0.
 
 // HealthStatus describes the status reported by GET /health on the in-process plugin.
 type HealthStatus struct {
-	OK      bool `json:"ok"`
-	Ready   bool `json:"ready"`
-	CbID    int  `json:"cb_id"`
-	HasHook bool `json:"has_hook"`
+	OK           bool   `json:"ok"`
+	Ready        bool   `json:"ready"`
+	CbID         int    `json:"cb_id"`
+	HasHook      bool   `json:"has_hook"`
+	HasQuestHook bool   `json:"has_quest_hook,omitempty"`
+	HasQMHooks   bool   `json:"has_qm_hooks,omitempty"`
+	QMPin        bool   `json:"qm_pin,omitempty"`
+	Build        string `json:"build,omitempty"`
 }
 
-// PartyPeer describes a remote endpoint in the active PlayFab Party network.
+// UnmarshalJSON accepts "qm_pin" as either a boolean or an object {"active": bool, ...}.
+func (h *HealthStatus) UnmarshalJSON(data []byte) error {
+	type rawHealthStatus struct {
+		OK           bool            `json:"ok"`
+		Ready        bool            `json:"ready"`
+		CbID         int             `json:"cb_id"`
+		HasHook      bool            `json:"has_hook"`
+		HasQuestHook bool            `json:"has_quest_hook,omitempty"`
+		HasQMHooks   bool            `json:"has_qm_hooks,omitempty"`
+		QMPin        json.RawMessage `json:"qm_pin,omitempty"`
+		Build        string          `json:"build,omitempty"`
+	}
+	var raw rawHealthStatus
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	qmPin, err := decodeQMPinFlag(raw.QMPin)
+	if err != nil {
+		return err
+	}
+	*h = HealthStatus{
+		OK:           raw.OK,
+		Ready:        raw.Ready,
+		CbID:         raw.CbID,
+		HasHook:      raw.HasHook,
+		HasQuestHook: raw.HasQuestHook,
+		HasQMHooks:   raw.HasQMHooks,
+		QMPin:        qmPin,
+		Build:        raw.Build,
+	}
+	return nil
+}
+
+func decodeQMPinFlag(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, nil
+	}
+	if trimmed[0] == '{' {
+		var obj struct {
+			Active bool `json:"active"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err != nil {
+			return false, err
+		}
+		return obj.Active, nil
+	}
+	var b bool
+	if err := json.Unmarshal(trimmed, &b); err != nil {
+		return false, err
+	}
+	return b, nil
+}
+
+// PartyPeer describes an endpoint in the active PlayFab Party network.
 type PartyPeer struct {
+	Local           bool   `json:"local,omitempty"`
 	EntityID        string `json:"entity_id"`
 	Name            string `json:"name"`
+	Platform        string `json:"platform,omitempty"`
 	UniqueID        uint16 `json:"unique_id"`
 	RTTMs           int    `json:"rtt_ms"`
 	ConnectionState string `json:"connection_state"`
@@ -56,6 +116,7 @@ type JoinRequest struct {
 	ConnectionString string `json:"connection_string,omitempty"`
 	LobbyID          string `json:"lobby_id,omitempty"`
 	IsQuestMatch     bool   `json:"is_quest_match,omitempty"`
+	QuestID          int    `json:"quest_id,omitempty"`
 }
 
 // Client talks to the in-process gbfr_join_bridge.dll loopback HTTP endpoint.
@@ -77,7 +138,7 @@ func NewClient(baseURL string) *Client {
 	return &Client{
 		baseURL: u,
 		httpClient: &http.Client{
-			Timeout: 2 * time.Second,
+			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				DisableKeepAlives: true,
 			},
@@ -120,7 +181,7 @@ func (c *Client) doGetJSON(ctx context.Context, path, httpErrPrefix, decodeErrPr
 // CheckHealth probes GET /health on the companion plugin.
 func (c *Client) CheckHealth(ctx context.Context) (*HealthStatus, error) {
 	var st HealthStatus
-	if err := c.doGetJSON(ctx, "/health", "插件健康检查异常", "解析插件健康状态失败", 16*1024, &st); err != nil {
+	if err := c.doGetJSON(ctx, "/health", "插件健康检查异常", "解析插件健康状态失败", 512*1024, &st); err != nil {
 		return nil, err
 	}
 	return &st, nil
@@ -138,9 +199,33 @@ func (c *Client) GetPartyStatus(ctx context.Context) (*PartyStatus, error) {
 	return &st, nil
 }
 
+// BridgeError represents a structured error response returned by POST /join.
+type BridgeError struct {
+	StatusCode int
+	Code       string
+	FSMResult  int
+	LobbyErr   int
+	Raw        string
+}
+
+func (e *BridgeError) Error() string {
+	msg := e.Code
+	if msg == "" {
+		msg = e.Raw
+	}
+	if e.FSMResult != 0 || e.LobbyErr != 0 {
+		return fmt.Sprintf("HTTP %d: %s (fsm_result=%d, lobby_err=%d)", e.StatusCode, msg, e.FSMResult, e.LobbyErr)
+	}
+	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, msg)
+}
+
 type joinResponse struct {
 	OK        bool   `json:"ok"`
 	SessionID string `json:"session_id"`
+	LobbyID   string `json:"lobby_id"`
+	QuestID   uint32 `json:"quest_id"`
+	FSMResult int    `json:"fsm_result"`
+	LobbyErr  int    `json:"lobby_err"`
 	Error     string `json:"error"`
 }
 
@@ -158,7 +243,15 @@ func (c *Client) JoinLobby(ctx context.Context, reqBody JoinRequest) error {
 	reqBody.SessionID = strings.TrimSpace(reqBody.SessionID)
 	reqBody.ConnectionString = strings.TrimSpace(reqBody.ConnectionString)
 	reqBody.LobbyID = strings.TrimSpace(reqBody.LobbyID)
-	if reqBody.SessionID == "" && reqBody.ConnectionString == "" && reqBody.LobbyID == "" {
+	if reqBody.IsQuestMatch {
+		if reqBody.LobbyID == "" || reqBody.ConnectionString == "" {
+			return &BridgeError{
+				StatusCode: http.StatusBadRequest,
+				Code:       "missing_target",
+				Raw:        "missing lobby_id or connection_string",
+			}
+		}
+	} else if reqBody.SessionID == "" && reqBody.ConnectionString == "" && reqBody.LobbyID == "" {
 		return errors.New("会话 ID 为空")
 	}
 
@@ -167,7 +260,11 @@ func (c *Client) JoinLobby(ctx context.Context, reqBody JoinRequest) error {
 		return err
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	timeout := 3 * time.Second
+	if reqBody.IsQuestMatch {
+		timeout = 25 * time.Second
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, c.baseURL+"/join", bytes.NewReader(payload))
@@ -178,6 +275,16 @@ func (c *Client) JoinLobby(ctx context.Context, reqBody JoinRequest) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return &BridgeError{
+				StatusCode: http.StatusGatewayTimeout,
+				Code:       "quest_join_timeout",
+				Raw:        err.Error(),
+			}
+		}
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
 		return fmt.Errorf("%w: %v", ErrBridgeUnavailable, err)
 	}
 	defer resp.Body.Close()
@@ -191,11 +298,13 @@ func (c *Client) JoinLobby(ctx context.Context, reqBody JoinRequest) error {
 	_ = json.Unmarshal(raw, &jr)
 
 	if resp.StatusCode != http.StatusOK || !jr.OK {
-		msg := jr.Error
-		if msg == "" {
-			msg = strings.TrimSpace(string(raw))
+		return &BridgeError{
+			StatusCode: resp.StatusCode,
+			Code:       jr.Error,
+			FSMResult:  jr.FSMResult,
+			LobbyErr:   jr.LobbyErr,
+			Raw:        strings.TrimSpace(string(raw)),
 		}
-		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 	}
 	return nil
 }
