@@ -164,6 +164,7 @@ type AppState struct {
 	overlayPollMu    sync.Mutex
 	stopOverlayPoll  chan struct{}
 	overlayPollingOn bool
+	overlayTextMode  bool
 
 	loading       bool
 	errText       string
@@ -1227,10 +1228,15 @@ func (a *AppState) View(c *ui.Context) {
 }
 
 func (a *AppState) renderHeader(c *ui.Context) {
-	ui.Row(c).Background(ColHeaderBg).Padding(12, 18).Gap(12).AlignItems(ui.Center).Children(func() {
-		ui.Column(c).Gap(2).Children(func() {
+	_, winH := c.Size()
+	padY, padX := float32(12), float32(18)
+	if winH > 0 && winH < 540 {
+		padY, padX = 8, 14
+	}
+	ui.Row(c).Background(ColHeaderBg).Padding(padY, padX).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Gap(2).MinWidth(0).Children(func() {
 			ui.Text(c, "GRANBLUE FANTASY: Relink").FontSize(a.fontSize(-2)).Bold().TextColor(ColGold)
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
 				ui.Text(c, "联机大厅搜索器").FontSize(a.fontSize(5)).Bold().TextColor(ColIvory)
 				a.renderStatusPill(c)
 				a.renderBridgePill(c)
@@ -1239,41 +1245,45 @@ func (a *AppState) renderHeader(c *ui.Context) {
 
 		ui.Spacer(c)
 
-		sf := ui.SearchField(c, &a.searchQuery).
-			Placeholder("搜任务 / #HEX / 会话ID / 房主…").
-			Label("搜索房间").
-			Width(210 * a.fontScale())
-		if sf.Changed() {
-			a.onSearchQueryEdited()
-		}
-		if sf.Submitted() {
-			a.TriggerServerSearch()
-		}
+		ui.Row(c).Gap(10).Wrap().AlignItems(ui.Center).MinWidth(0).Children(func() {
+			sf := ui.SearchField(c, &a.searchQuery).
+				Placeholder("搜任务 / #HEX / 会话ID / 房主…").
+				Label("搜索房间").
+				Width(210 * a.fontScale()).
+				MinWidth(130 * a.fontScale()).
+				Shrink(1)
+			if sf.Changed() {
+				a.onSearchQueryEdited()
+			}
+			if sf.Submitted() {
+				a.TriggerServerSearch()
+			}
 
-		if ui.Button(c, "全服搜").Disabled(a.loading || strings.TrimSpace(a.searchQuery) == "").Clicked() {
-			a.TriggerServerSearch()
-		}
+			if ui.Button(c, "全服搜").Disabled(a.loading || strings.TrimSpace(a.searchQuery) == "").Clicked() {
+				a.TriggerServerSearch()
+			}
 
-		ui.Checkbox(c, &a.autoRefresh, "自动刷新 30s")
+			ui.Checkbox(c, &a.autoRefresh, "自动刷新 30s")
 
-		if a.loading {
-			ui.Spinner(c).Label("正在刷新")
-		}
+			if a.loading {
+				ui.Spinner(c).Label("正在刷新")
+			}
 
-		cd := a.cooldownSeconds()
-		btnLabel := "刷新 (F5)"
-		if a.loading {
-			btnLabel = "查询中…"
-		} else if cd > 0 {
-			btnLabel = fmt.Sprintf("冷却 %ds", cd)
-		}
-		if ui.PrimaryButton(c, btnLabel).Disabled(a.loading || cd > 0).Clicked() {
-			a.Refresh()
-		}
+			cd := a.cooldownSeconds()
+			btnLabel := "刷新 (F5)"
+			if a.loading {
+				btnLabel = "查询中…"
+			} else if cd > 0 {
+				btnLabel = fmt.Sprintf("冷却 %ds", cd)
+			}
+			if ui.PrimaryButton(c, btnLabel).Disabled(a.loading || cd > 0).Clicked() {
+				a.Refresh()
+			}
 
-		if ui.Button(c, "设置").Clicked() {
-			a.settingsOpen = true
-		}
+			if ui.Button(c, "设置").Clicked() {
+				a.settingsOpen = true
+			}
+		})
 	})
 }
 
@@ -1437,9 +1447,36 @@ func (a *AppState) renderErrorBanner(c *ui.Context) {
 	})
 }
 
+func computeTableColumns(availW, scale float32) []ui.TableColumn {
+	compactTotal := float32(760) * scale
+	idealTotal := float32(1100) * scale
+	t := float32(1.0)
+	if availW > 0 {
+		if availW <= compactTotal {
+			t = 0
+		} else if availW < idealTotal {
+			t = (availW - compactTotal) / (idealTotal - compactTotal)
+		}
+	}
+	lerp := func(minW, idealW float32) float32 {
+		return (minW + (idealW-minW)*t) * scale
+	}
+	return []ui.TableColumn{
+		{Title: "类型", ID: "type", Width: lerp(68, 84), Sortable: true},
+		{Title: "任务 / 房态", ID: "quest", MinWidth: lerp(112, 180), Sortable: true},
+		{Title: "难度 / 战力", ID: "power", Width: lerp(108, 154), Sortable: true},
+		{Title: "人数", ID: "players", Width: lerp(48, 62), Align: ui.Center, Sortable: true},
+		{Title: "状态", ID: "status", Width: lerp(74, 94), Sortable: true},
+		{Title: "平台", ID: "platform", Width: lerp(68, 84), Sortable: true},
+		{Title: "房主", ID: "leader", Width: lerp(72, 140), Sortable: true},
+		{Title: "会话 ID", ID: "session", Width: lerp(70, 150)},
+		{Title: "操作", ID: "action", Width: lerp(140, 152), Fixed: true, Align: ui.Center},
+	}
+}
+
 func (a *AppState) renderTable(c *ui.Context) {
 	if len(a.viewLobbies) == 0 {
-		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
+		ui.Column(c).Grow(1).MinHeight(0).Center().Padding(12, 16).Gap(10).Children(func() {
 			if a.loading {
 				ui.Spinner(c).Label("正在拉取全服房间")
 				ui.Text(c, "正在从 PlayFab 获取实时大厅列表…").FontSize(a.fontSize(1)).TextColor(ColSilver)
@@ -1454,18 +1491,9 @@ func (a *AppState) renderTable(c *ui.Context) {
 		return
 	}
 
+	winW, _ := c.Size()
 	scale := a.fontScale()
-	cols := []ui.TableColumn{
-		{Title: "类型", ID: "type", Width: 84 * scale, Sortable: true},
-		{Title: "任务 / 房态", ID: "quest", MinWidth: 210 * scale, Sortable: true},
-		{Title: "难度 / 战力", ID: "power", Width: 146 * scale, Sortable: true},
-		{Title: "人数", ID: "players", Width: 64 * scale, Align: ui.Center, Sortable: true},
-		{Title: "状态", ID: "status", Width: 96 * scale, Sortable: true},
-		{Title: "平台", ID: "platform", Width: 88 * scale, Sortable: true},
-		{Title: "房主", ID: "leader", Width: 148 * scale, Sortable: true},
-		{Title: "会话 ID", ID: "session", Width: 160 * scale},
-		{Title: "操作", ID: "action", Width: 152 * scale, Fixed: true, Align: ui.Center},
-	}
+	cols := computeTableColumns(winW, scale)
 
 	page := a.pageLobbies()
 	tbl := ui.Table(c, &a.tableState, cols, len(page), func(row, col int) {
@@ -1478,10 +1506,10 @@ func (a *AppState) renderTable(c *ui.Context) {
 				pillScaled(c, "自由大厅", ColTypeFreeBg, ColTypeFreeText, a.fontSize(-2))
 			}
 		case 1:
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, lb.QuestName).SingleLine().TextColor(ColIvory).Grow(1)
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).MinWidth(0).Children(func() {
+				ui.Text(c, lb.QuestName).SingleLine().Ellipsis("…").TextColor(ColIvory).Grow(1).MinWidth(0)
 				if lb.QuestHex != "" {
-					ui.Text(c, "#"+lb.QuestHex).FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
+					ui.Text(c, "#"+lb.QuestHex).FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine().Shrink(0)
 				}
 			})
 		case 2:
@@ -1515,9 +1543,9 @@ func (a *AppState) renderTable(c *ui.Context) {
 			pBg, pFg := platformColors(lb.LeaderPlatform)
 			pillScaled(c, lb.PlatformLabel, pBg, pFg, a.fontSize(-2))
 		case 6:
-			ui.Text(c, lb.LeaderName).SingleLine().TextColor(ColIvory)
+			ui.Text(c, lb.LeaderName).SingleLine().Ellipsis("…").TextColor(ColIvory).MinWidth(0)
 		case 7:
-			ui.Text(c, lb.SessionID).SingleLine().FontSize(a.fontSize(-1)).TextColor(ColGoldSoft)
+			ui.Text(c, lb.SessionID).SingleLine().Ellipsis("…").FontSize(a.fontSize(-1)).TextColor(ColGoldSoft).MinWidth(0)
 		case 8:
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				if ui.PrimaryButton(c.Key("join-"+lb.LobbyID), "加入").Clicked() {
@@ -1528,7 +1556,7 @@ func (a *AppState) renderTable(c *ui.Context) {
 				}
 			})
 		}
-	}).Grow(1)
+	}).Grow(1).MinHeight(0).MinWidth(0).KeepScrollbars(true)
 
 	if tbl.Changed() {
 		a.ApplyFilters()
@@ -1541,20 +1569,25 @@ func (a *AppState) renderTable(c *ui.Context) {
 }
 
 func (a *AppState) renderFooter(c *ui.Context) {
-	ui.Row(c).Background(ColHeaderBg).Padding(10, 18).Gap(12).AlignItems(ui.Center).Children(func() {
+	_, winH := c.Size()
+	padY, padX := float32(10), float32(18)
+	if winH > 0 && winH < 540 {
+		padY, padX = 8, 14
+	}
+	ui.Row(c).Background(ColHeaderBg).Padding(padY, padX).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
 		if lb, ok := a.selectedLobby(); ok {
-			ui.Column(c).Gap(2).Grow(1).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, lb.QuestName).Bold().FontSize(a.fontSize(1)).TextColor(ColGoldSoft).SingleLine()
+			ui.Column(c).Gap(2).Grow(1).MinWidth(180 * a.fontScale()).Clip().Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).MinWidth(0).Children(func() {
+					ui.Text(c, lb.QuestName).Bold().FontSize(a.fontSize(1)).TextColor(ColGoldSoft).SingleLine().Ellipsis("…").MinWidth(0)
 					if lb.QuestHex != "" {
-						ui.Text(c, "#"+lb.QuestHex).FontSize(a.fontSize(-1)).TextColor(ColSilver)
+						ui.Text(c, "#"+lb.QuestHex).FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine().Shrink(0)
 					}
-					ui.Textf(c, "· 会话ID: %s", lb.SessionID).FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine()
+					ui.Textf(c, "· 会话ID: %s", lb.SessionID).FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine().Ellipsis("…").MinWidth(0)
 				})
 				ui.Textf(c, "房主: %s (%s) · 地区: %s · 人数: %d/%d · 等级/战力: Lv.%d / %d",
 					lb.LeaderName, lb.PlatformLabel, lb.RegionLabel,
 					lb.CurrentPlayers, lb.MaxPlayers, lb.Level, lb.Power).
-					FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine()
+					FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine().Ellipsis("…").MinWidth(0)
 			})
 
 			if ui.PrimaryButton(c, "直接加入房间").Clicked() {
@@ -1565,7 +1598,7 @@ func (a *AppState) renderFooter(c *ui.Context) {
 			}
 		} else {
 			ui.Text(c, "提示：在游戏内加载 plugin\\xinput9_1_0.dll 后，点击「加入」或双击房间即可直接在游戏进程内进入自由大厅或任务匹配房间").
-				FontSize(a.fontSize(-1)).TextColor(ColSilver).Grow(1)
+				FontSize(a.fontSize(-1)).TextColor(ColSilver).Grow(1).MinWidth(180 * a.fontScale())
 		}
 
 		totalPages := a.TotalPages()

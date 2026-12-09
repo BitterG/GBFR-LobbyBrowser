@@ -415,7 +415,8 @@ func TestFontSizeScalingAndSettingsModal(t *testing.T) {
 		"界面与悬浮窗设置",
 		"界面字体大小",
 		"开启房间延迟悬浮窗",
-		"悬浮窗透明度",
+		"悬浮窗文字透明度",
+		"悬浮窗背景透明度",
 		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽边缘/四角可调大小",
 	} {
 		if !tester.HasText(expected) {
@@ -495,15 +496,15 @@ func TestOverlayLifecycleOpacityAndPolling(t *testing.T) {
 	defer app.Shutdown()
 	app.overlayFactory = func() overlayWindowHandle { return mockOverlay }
 
-	// Enable overlay -> window shown with opacity 0.85, polling starts
+	// Enable overlay -> window shown at full per-pixel alpha (opacity 1.0), polling starts
 	app.SetOverlayEnabled(true)
 
 	mockOverlay.mu.Lock()
 	vis := mockOverlay.visible
 	op := mockOverlay.opacity
 	mockOverlay.mu.Unlock()
-	if !vis || math.Abs(op-0.85) > 0.001 {
-		t.Fatalf("overlay after enable: visible=%v opacity=%v", vis, op)
+	if !vis || math.Abs(op-1.0) > 0.001 {
+		t.Fatalf("overlay after enable: visible=%v opacity=%v (want per-pixel opacity 1.0)", vis, op)
 	}
 
 	deadline := time.Now().Add(1 * time.Second)
@@ -514,18 +515,37 @@ func TestOverlayLifecycleOpacityAndPolling(t *testing.T) {
 		t.Fatalf("expected PartyMonitor.GetPartyStatus to be polled when overlay enabled")
 	}
 
-	// Adjust opacity live and check clamping
-	app.SetOverlayOpacity(0.55)
+	// Adjust background and text opacity independently and check clamping & invalidation
 	mockOverlay.mu.Lock()
-	op = mockOverlay.opacity
+	invBefore := mockOverlay.invalidated
 	mockOverlay.mu.Unlock()
-	if math.Abs(op-0.55) > 0.001 {
-		t.Fatalf("overlay opacity = %v, want 0.55", op)
+
+	app.SetOverlayBgOpacity(0.40)
+	if math.Abs(app.Settings().OverlayBgOpacity-0.40) > 0.001 || math.Abs(app.Settings().OverlayTextOpacity-1.0) > 0.001 {
+		t.Fatalf("expected bg=0.40 text=1.0, got %+v", app.Settings())
 	}
 
-	app.SetOverlayOpacity(0.10)
-	if app.Settings().OverlayOpacity != 0.25 {
-		t.Fatalf("expected opacity clamped to 0.25, got %v", app.Settings().OverlayOpacity)
+	app.SetOverlayBgOpacity(-0.20)
+	if app.Settings().OverlayBgOpacity != 0.0 {
+		t.Fatalf("expected bg opacity clamped to 0.0, got %v", app.Settings().OverlayBgOpacity)
+	}
+
+	app.SetOverlayTextOpacity(0.60)
+	if math.Abs(app.Settings().OverlayTextOpacity-0.60) > 0.001 || app.Settings().OverlayBgOpacity != 0.0 {
+		t.Fatalf("expected text=0.60 bg=0.0, got %+v", app.Settings())
+	}
+
+	app.SetOverlayTextOpacity(0.10)
+	if app.Settings().OverlayTextOpacity != 0.25 {
+		t.Fatalf("expected text opacity clamped to 0.25, got %v", app.Settings().OverlayTextOpacity)
+	}
+
+	mockOverlay.mu.Lock()
+	invAfter := mockOverlay.invalidated
+	opAfter := mockOverlay.opacity
+	mockOverlay.mu.Unlock()
+	if invAfter <= invBefore || math.Abs(opAfter-1.0) > 0.001 {
+		t.Fatalf("expected overlay invalidated with window opacity still 1.0, inv=%d->%d op=%v", invBefore, invAfter, opAfter)
 	}
 
 	// Disable overlay -> window hidden, polling stops
@@ -762,31 +782,52 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 		prevY = rect.Y
 	}
 
-	// Verify font_size 20 fits all 4 rows inside minOverlayHeightForFourRows(20).
-	app.SetFontSize(20)
-	h20 := minOverlayHeightForFourRows(20)
-	hiTester20 := ui.NewTester(app.OverlayView, 544, h20)
-	hiTester20.Frame()
-	if rect, ok := hiTester20.Find("苦瓜 [Steam] (本机)"); !ok || rect.Y+rect.H > float32(h20) {
-		t.Fatalf("expected 4th row to fit inside %dpx at font 20, ok=%v rect=%+v", h20, ok, rect)
+	// Verify font_size 13, 17, 20 all fit 4 rows cleanly inside minOverlayHeightForFourRows.
+	for _, fs := range []float64{13, 17, 20} {
+		app.SetFontSize(fs)
+		h := minOverlayHeightForFourRows(fs)
+		ft := ui.NewTester(app.OverlayView, 544, h)
+		ft.Frame()
+		if rect, ok := ft.Find("苦瓜 [Steam] (本机)"); !ok || rect.Y+rect.H > float32(h) {
+			t.Fatalf("expected 4th row to fit inside %dpx at font %.0f, ok=%v rect=%+v", h, fs, ok, rect)
+		}
 	}
 	app.SetFontSize(13)
 
-	// Quick opacity - / + buttons
+	// Quick opacity - / + buttons adjust background opacity ("底") by default
+	if !tester.HasText("底") {
+		t.Fatalf("expected default overlay quick opacity mode toggle 底")
+	}
 	if err := tester.Click("-"); err != nil {
-		t.Fatalf("click - opacity button failed: %v", err)
+		t.Fatalf("click - bg opacity button failed: %v", err)
 	}
 	tester.Frame()
-	if !tester.HasText("75%") {
-		t.Fatalf("expected opacity readout 75%% after -, got settings=%+v", app.Settings())
+	if !tester.HasText("75%") || math.Abs(app.Settings().OverlayBgOpacity-0.75) > 0.001 || math.Abs(app.Settings().OverlayTextOpacity-1.0) > 0.001 {
+		t.Fatalf("expected bg opacity 75%% and text 100%% after -, got settings=%+v", app.Settings())
 	}
 
 	if err := tester.Click("+"); err != nil {
-		t.Fatalf("click + opacity button failed: %v", err)
+		t.Fatalf("click + bg opacity button failed: %v", err)
 	}
 	tester.Frame()
 	if !tester.HasText("85%") {
-		t.Fatalf("expected opacity readout 85%% after +, got settings=%+v", app.Settings())
+		t.Fatalf("expected bg opacity readout 85%% after +, got settings=%+v", app.Settings())
+	}
+
+	// Clicking 底 switches quick controls to text opacity ("字") without changing bg opacity
+	if err := tester.Click("底"); err != nil {
+		t.Fatalf("click 底 toggle failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("字") || !tester.HasText("100%") {
+		t.Fatalf("expected text opacity mode 字 / 100%% after toggle")
+	}
+	if err := tester.Click("-"); err != nil {
+		t.Fatalf("click - text opacity button failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("90%") || math.Abs(app.Settings().OverlayTextOpacity-0.90) > 0.001 || math.Abs(app.Settings().OverlayBgOpacity-0.85) > 0.001 {
+		t.Fatalf("expected text opacity 90%% with bg unchanged at 85%%, got settings=%+v", app.Settings())
 	}
 
 	// Close button sets OverlayEnabled = false
@@ -1135,6 +1176,257 @@ func TestOrderOverlayPeersRegionShortAndAutoExpandHeight(t *testing.T) {
 	_, hTall := shortOverlay.Size()
 	if hTall != 420 {
 		t.Fatalf("expected tall overlay height 420 to stay untouched, got %d", hTall)
+	}
+}
+
+func TestResponsiveTableAndWindowShrinkNoOcclusion(t *testing.T) {
+	var copied string
+	bridge := &mockBridge{
+		ready:        true,
+		joined:       make(chan string, 4),
+		joinedTarget: make(chan JoinTarget, 4),
+		joinTimeout:  make(chan time.Duration, 4),
+	}
+	app := NewAppState(AppOptions{
+		Bridge:       bridge,
+		CopyFn:       func(s string) { copied = s },
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+
+	lobbies := make([]playfab.Lobby, 0, 25)
+	for i := 0; i < 25; i++ {
+		lobbies = append(lobbies, playfab.Lobby{
+			LobbyID:          fmt.Sprintf("lobby-resp-%02d", i),
+			SessionID:        fmt.Sprintf("SESS%012d", i),
+			ConnectionString: fmt.Sprintf("conn-resp-%02d", i),
+			QuestID:          401000 + i,
+			QuestHex:         fmt.Sprintf("%06X", 401000+i),
+			QuestName:        fmt.Sprintf("终末的幻象与长任务名测试房间 #%02d", i),
+			DifficultyLabel:  "PROUD",
+			Power:            22000 + i*100,
+			CurrentPlayers:   2,
+			MaxPlayers:       4,
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
+			LeaderName:       fmt.Sprintf("VeryLongPlayerName_%02d", i),
+			RegionLabel:      "日本",
+		})
+	}
+	app.SetLobbies(lobbies, len(lobbies))
+
+	tester := ui.NewTester(app.View, 1260, 760)
+	type vpCase struct {
+		name     string
+		w, h     int
+		fontSize float64
+	}
+	cases := []vpCase{
+		{name: "wide_1260x760", w: 1260, h: 760, fontSize: 13},
+		{name: "medium_960x540", w: 960, h: 540, fontSize: 13},
+		{name: "compact_760x420", w: 760, h: 420, fontSize: 13},
+		{name: "large_font_980x560", w: 980, h: 560, fontSize: 17},
+	}
+
+	for _, tc := range cases {
+		app.SetFontSize(tc.fontSize)
+		tester.SetSize(tc.w, tc.h)
+		tester.Frame()
+
+		for _, label := range []string{"加入", "复制", "刷新 (F5)", "设置", "上一页", "下一页"} {
+			rect, ok := tester.Find(label)
+			if !ok {
+				t.Fatalf("%s: expected %q to render", tc.name, label)
+			}
+			if rect.X < 0 || rect.X+rect.W > float32(tc.w)+1 || rect.Y < 0 || rect.Y+rect.H > float32(tc.h)+1 {
+				t.Fatalf("%s: %q clipped outside %dx%d viewport: rect=%+v", tc.name, label, tc.w, tc.h, rect)
+			}
+		}
+	}
+
+	// Verify interactive click on 加入 and 复制 still works in compact 760x420 window.
+	app.SetFontSize(13)
+	tester.SetSize(760, 420)
+	tester.Frame()
+	if err := tester.Click("复制"); err != nil {
+		t.Fatalf("click 复制 in 760x420 failed: %v", err)
+	}
+	if copied != "SESS000000000000" {
+		t.Fatalf("copied = %q, want SESS000000000000", copied)
+	}
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click 加入 in 760x420 failed: %v", err)
+	}
+	select {
+	case target := <-bridge.joinedTarget:
+		if target.SessionID != "SESS000000000000" {
+			t.Fatalf("joined unexpected session %+v", target)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for bridge.JoinLobby in 760x420")
+	}
+}
+
+func TestOverlaySeparateTextAndBgOpacityPixels(t *testing.T) {
+	app := NewAppState(AppOptions{
+		Settings: config.Settings{
+			FontSize:           13,
+			OverlayEnabled:     true,
+			OverlayTextOpacity: 1.0,
+			OverlayBgOpacity:   0.0,
+			OverlayWidth:       440,
+			OverlayHeight:      220,
+		},
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       true,
+		ConnectionState: "connected",
+		Region:          "japaneast",
+		RelayRTTMs:      38,
+		Peers: []PartyPeer{
+			{Slot: 0, EntityID: "P1", InGameName: "Vane", Platform: "Steam", RTTMs: 40, ConnectionState: "connected", ConnectionType: "direct"},
+			{Local: true, Slot: 1, EntityID: "LOCAL", InGameName: "苦瓜", Platform: "Steam", RTTMs: -1, ConnectionState: "connected"},
+		},
+	})
+
+	tester := ui.NewTester(app.OverlayView, 440, 220)
+	tester.Frame()
+
+	titleRect, ok := tester.Find("GBFR 网络监控")
+	if !ok {
+		t.Fatalf("expected overlay title")
+	}
+	summaryRect, ok := tester.Find("人数:")
+	if !ok {
+		t.Fatalf("expected overlay summary")
+	}
+	bgSampleX := 390
+	bgSampleY := int(summaryRect.Y + summaryRect.H/2)
+
+	// 1. bg=0%, text=100%: background pixel is alpha 0 while title text has opaque glyph pixels (>180).
+	imgZeroBg := tester.Image()
+	if gotA := imgZeroBg.RGBAAt(bgSampleX, bgSampleY).A; gotA != 0 {
+		t.Fatalf("bg=0%% expected transparent background pixel at (%d,%d), got A=%d", bgSampleX, bgSampleY, gotA)
+	}
+	var maxTitleAlphaFull uint8
+	for y := int(titleRect.Y); y < int(titleRect.Y+titleRect.H); y++ {
+		for x := int(titleRect.X); x < int(titleRect.X+titleRect.W); x++ {
+			if a := imgZeroBg.RGBAAt(x, y).A; a > maxTitleAlphaFull {
+				maxTitleAlphaFull = a
+			}
+		}
+	}
+	if maxTitleAlphaFull <= 180 {
+		t.Fatalf("bg=0%% text=100%% expected crisp title glyph alpha > 180, got %d", maxTitleAlphaFull)
+	}
+
+	// 2. bg=0%, text=35%: background stays alpha 0 while text alpha drops independently.
+	app.SetOverlayTextOpacity(0.35)
+	tester.Frame()
+	imgDimText := tester.Image()
+	if gotA := imgDimText.RGBAAt(bgSampleX, bgSampleY).A; gotA != 0 {
+		t.Fatalf("bg=0%% text=35%% expected background pixel A=0, got %d", gotA)
+	}
+	var maxTitleAlphaDim uint8
+	for y := int(titleRect.Y); y < int(titleRect.Y+titleRect.H); y++ {
+		for x := int(titleRect.X); x < int(titleRect.X+titleRect.W); x++ {
+			if a := imgDimText.RGBAAt(x, y).A; a > maxTitleAlphaDim {
+				maxTitleAlphaDim = a
+			}
+		}
+	}
+	if maxTitleAlphaDim == 0 || maxTitleAlphaDim >= maxTitleAlphaFull-60 {
+		t.Fatalf("bg=0%% text=35%% expected significantly reduced text alpha vs full=%d, got %d", maxTitleAlphaFull, maxTitleAlphaDim)
+	}
+
+	// 3. bg=90%, text=35%: background alpha rises > 200 independently of text opacity.
+	app.SetOverlayBgOpacity(0.90)
+	tester.Frame()
+	imgHighBg := tester.Image()
+	if gotA := imgHighBg.RGBAAt(bgSampleX, bgSampleY).A; gotA <= 200 {
+		t.Fatalf("bg=90%% text=35%% expected opaque background pixel A > 200 at (%d,%d), got %d", bgSampleX, bgSampleY, gotA)
+	}
+}
+
+func TestOverlayFourPeersNoExtraBottomMargin(t *testing.T) {
+	app := NewAppState(AppOptions{
+		Settings: config.Settings{
+			FontSize:           13,
+			OverlayEnabled:     true,
+			OverlayTextOpacity: 1.0,
+			OverlayBgOpacity:   0.85,
+			OverlayWidth:       440,
+			OverlayHeight:      300,
+		},
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+
+	app.SetPartySnapshot(&PartySnapshot{
+		OK:              true,
+		PartyHooked:     true,
+		InNetwork:       true,
+		ConnectionState: "connected",
+		Region:          "japaneast",
+		RelayRTTMs:      42,
+		LocalEntityID:   "LOCAL001",
+		Peers: []PartyPeer{
+			{Leader: true, Slot: 0, EntityID: "P0", InGameName: "Vane", Platform: "Steam", UniqueID: 2, RTTMs: 68, ConnectionState: "connected", IsRelay: true, ConnectionType: "relay"},
+			{Slot: 1, EntityID: "P1", InGameName: "Lancelot", Platform: "PS5", UniqueID: 3, RTTMs: 24, ConnectionState: "connected", ConnectionType: "direct"},
+			{Slot: 2, EntityID: "P2", InGameName: "Percival", Platform: "Switch 2", UniqueID: 4, RTTMs: 55, ConnectionState: "connected", ConnectionType: "direct"},
+			{Local: true, Slot: 3, EntityID: "LOCAL001", InGameName: "苦瓜", Platform: "Steam", UniqueID: 1, RTTMs: -1, ConnectionState: "connected"},
+		},
+	})
+
+	// Render inside a tall 440x300 viewport (legacy saved height) and verify the card hugs row 4 with zero extra margin.
+	tester := ui.NewTester(app.OverlayView, 440, 300)
+	tester.Frame()
+
+	row4, ok := tester.Find("苦瓜 [Steam] (本机)")
+	if !ok {
+		t.Fatalf("expected 4th peer row to render")
+	}
+	if row4.Y+row4.H > float32(minOverlayHeightForFourRows(13)) {
+		t.Fatalf("expected 4th row bottom %.1f <= minOverlayHeightForFourRows(13) %d", row4.Y+row4.H, minOverlayHeightForFourRows(13))
+	}
+
+	img := tester.Image()
+	scanStartY := int(math.Ceil(float64(row4.Y+row4.H))) + 14
+	for y := scanStartY; y <= 295; y++ {
+		if a := img.RGBAAt(220, y).A; a != 0 {
+			t.Fatalf("found non-transparent extra bottom margin below 4th peer row (row4 bottom=%.1f) at y=%d: A=%d", row4.Y+row4.H, y, a)
+		}
+	}
+
+	// Verify actual painted card bottom matches minOverlayHeightForFourRows tightly (<= 10px slack) across font sizes.
+	for _, fs := range []float64{13, 17, 20} {
+		app.SetFontSize(fs)
+		h := minOverlayHeightForFourRows(fs)
+		ft := ui.NewTester(app.OverlayView, 544, 340)
+		ft.Frame()
+		r4, ok := ft.Find("苦瓜 [Steam] (本机)")
+		if !ok {
+			t.Fatalf("font %.0f: expected 4th row", fs)
+		}
+		fImg := ft.Image()
+		paintedBottom := 0
+		for y := 339; y >= 0; y-- {
+			if fImg.RGBAAt(272, y).A > 0 {
+				paintedBottom = y + 1
+				break
+			}
+		}
+		if paintedBottom > h {
+			t.Fatalf("font %.0f: painted card bottom %d exceeds minOverlayHeightForFourRows %d (row4 bottom=%.1f)", fs, paintedBottom, h, r4.Y+r4.H)
+		}
+		if h-paintedBottom > 12 {
+			t.Fatalf("font %.0f: minOverlayHeightForFourRows %d leaves too much slack above painted bottom %d", fs, h, paintedBottom)
+		}
 	}
 }
 

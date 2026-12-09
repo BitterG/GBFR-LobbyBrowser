@@ -92,17 +92,32 @@ func (a *AppState) renderSettingsModal(c *ui.Context) {
 				})
 
 				ui.Column(c).Gap(6).Children(func() {
-					opacityPct := math.Round(a.settings.OverlayOpacity * 100)
+					textOpacityPct := math.Round(a.settings.OverlayTextOpacity * 100)
 					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-						ui.Text(c, "悬浮窗透明度").FontSize(a.fontSize(0)).TextColor(ColSilver).Grow(1)
-						ui.Textf(c, "%d%%", int(opacityPct)).FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
+						ui.Text(c, "悬浮窗文字透明度").FontSize(a.fontSize(0)).TextColor(ColSilver).Grow(1)
+						ui.Textf(c, "%d%%", int(textOpacityPct)).FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
 					})
-					if ui.Slider(c, &opacityPct, config.MinOverlayOpacity*100, config.MaxOverlayOpacity*100).
+					if ui.Slider(c, &textOpacityPct, config.MinOverlayTextOpacity*100, config.MaxOverlayTextOpacity*100).
 						Step(1).
-						Label("悬浮窗透明度").
+						Label("悬浮窗文字透明度").
 						Grow(1).
 						Changed() {
-						a.SetOverlayOpacity(opacityPct / 100.0)
+						a.SetOverlayTextOpacity(textOpacityPct / 100.0)
+					}
+				})
+
+				ui.Column(c).Gap(6).Children(func() {
+					bgOpacityPct := math.Round(a.settings.OverlayBgOpacity * 100)
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, "悬浮窗背景透明度").FontSize(a.fontSize(0)).TextColor(ColSilver).Grow(1)
+						ui.Textf(c, "%d%%", int(bgOpacityPct)).FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft)
+					})
+					if ui.Slider(c, &bgOpacityPct, config.MinOverlayBgOpacity*100, config.MaxOverlayBgOpacity*100).
+						Step(1).
+						Label("悬浮窗背景透明度").
+						Grow(1).
+						Changed() {
+						a.SetOverlayBgOpacity(bgOpacityPct / 100.0)
 					}
 				})
 
