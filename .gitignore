@@ -1,6 +1,9 @@
 *.exe
 *.exe~
 *.dll
+*.bak
 *.log
 *.tmp
 .DS_Store
+docs/traces/
+tools/__pycache__/
