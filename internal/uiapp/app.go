@@ -49,8 +49,12 @@ type LobbyJoiner interface {
 // PartyPeer describes an endpoint in the active PlayFab Party network.
 type PartyPeer struct {
 	Local           bool
+	Leader          bool
+	Slot            int
 	EntityID        string
 	Name            string
+	InGameName      string
+	PlatformName    string
 	Platform        string
 	UniqueID        uint16
 	RTTMs           int
@@ -152,6 +156,7 @@ type AppState struct {
 	platSteam      bool
 	platPS5        bool
 	platPS4        bool
+	platSwitch     bool
 	regionFilter   string
 	onlyUnlocked   bool
 	onlyNoPassword bool
@@ -197,6 +202,7 @@ func NewAppState(opts AppOptions) *AppState {
 		platSteam:      true,
 		platPS5:        true,
 		platPS4:        true,
+		platSwitch:     true,
 		regionFilter:   "全部地区",
 		onlyUnlocked:   true,
 		onlyNoPassword: true,
@@ -507,14 +513,16 @@ func (a *AppState) ApplyFilters() {
 
 func (a *AppState) platformAllowed(p int) bool {
 	switch p {
-	case 1:
+	case 0, 1:
 		return a.platSteam
 	case 3:
 		return a.platPS5
 	case 2:
 		return a.platPS4
+	case 5:
+		return a.platSwitch
 	default:
-		return a.platSteam || a.platPS5 || a.platPS4
+		return a.platSteam || a.platPS5 || a.platPS4 || a.platSwitch
 	}
 }
 
@@ -740,6 +748,9 @@ func (a *AppState) renderFilters(c *ui.Context) {
 			if ui.Checkbox(c, &a.platPS4, "PS4").Changed() {
 				a.ApplyFilters()
 			}
+			if ui.Checkbox(c, &a.platSwitch, "Switch 2").Changed() {
+				a.ApplyFilters()
+			}
 		})
 
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -803,7 +814,7 @@ func (a *AppState) renderTable(c *ui.Context) {
 		{Title: "难度 / 战力", ID: "power", Width: 146 * scale, Sortable: true},
 		{Title: "人数", ID: "players", Width: 64 * scale, Align: ui.Center, Sortable: true},
 		{Title: "状态", ID: "status", Width: 96 * scale, Sortable: true},
-		{Title: "平台", ID: "platform", Width: 74 * scale, Sortable: true},
+		{Title: "平台", ID: "platform", Width: 88 * scale, Sortable: true},
 		{Title: "房主", ID: "leader", Width: 148 * scale, Sortable: true},
 		{Title: "会话 ID", ID: "session", Width: 160 * scale},
 		{Title: "操作", ID: "action", Width: 152 * scale, Fixed: true, Align: ui.Center},
@@ -1096,12 +1107,16 @@ func pillScaled(c *ui.Context, text string, bg, fg ui.Color, fontSize float32) {
 
 func platformColors(p int) (ui.Color, ui.Color) {
 	switch p {
+	case 0:
+		return ColSteamBg, ColSilver
 	case 1:
 		return ColSteamBg, ColSteamText
 	case 3:
 		return ColPS5Bg, ColPS5Text
 	case 2:
 		return ColPS4Bg, ColPS4Text
+	case 5:
+		return ColSwitchBg, ColSwitchText
 	default:
 		return ColTypeQuestBg, ColTypeQuestText
 	}

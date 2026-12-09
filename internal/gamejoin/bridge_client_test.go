@@ -25,8 +25,11 @@ func TestBridgeClientHealthJoinAndParty(t *testing.T) {
 		Peers: []PartyPeer{
 			{
 				Local:           true,
+				Slot:            0,
 				EntityID:        "1234ABCD",
 				Name:            "苦瓜",
+				InGameName:      "苦瓜",
+				PlatformName:    "kugua_steam",
 				Platform:        "Steam",
 				UniqueID:        1,
 				RTTMs:           -1,
@@ -35,8 +38,12 @@ func TestBridgeClientHealthJoinAndParty(t *testing.T) {
 				ConnectionType:  "unknown",
 			},
 			{
+				Leader:          true,
+				Slot:            1,
 				EntityID:        "5678EF01",
 				Name:            "PlayerName",
+				InGameName:      "PlayerName",
+				PlatformName:    "player_steam",
 				Platform:        "Steam",
 				UniqueID:        2,
 				RTTMs:           68,
@@ -45,6 +52,7 @@ func TestBridgeClientHealthJoinAndParty(t *testing.T) {
 				ConnectionType:  "relay",
 			},
 			{
+				Slot:            2,
 				EntityID:        "9ABC0123",
 				Name:            "",
 				UniqueID:        3,
@@ -94,6 +102,7 @@ func TestBridgeClientHealthJoinAndParty(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL)
+	c.memSnapshotFn = nil // isolate unit test from any live running GBFR process
 	ctx := context.Background()
 
 	st, err := c.CheckHealth(ctx)
@@ -113,10 +122,10 @@ func TestBridgeClientHealthJoinAndParty(t *testing.T) {
 		len(ps.Peers) != 3 {
 		t.Fatalf("unexpected party status: %+v", ps)
 	}
-	if !ps.Peers[0].Local || ps.Peers[0].Name != "苦瓜" || ps.Peers[0].Platform != "Steam" || ps.Peers[0].RTTMs != -1 {
+	if !ps.Peers[0].Local || ps.Peers[0].Slot != 0 || ps.Peers[0].InGameName != "苦瓜" || ps.Peers[0].PlatformName != "kugua_steam" || ps.Peers[0].Platform != "Steam" || ps.Peers[0].RTTMs != -1 {
 		t.Fatalf("unexpected local peer[0]: %+v", ps.Peers[0])
 	}
-	if ps.Peers[1].Local || ps.Peers[1].UniqueID != 2 || ps.Peers[1].Platform != "Steam" || !ps.Peers[1].IsRelay || ps.Peers[1].ConnectionType != "relay" || ps.Peers[1].RTTMs != 68 {
+	if ps.Peers[1].Local || !ps.Peers[1].Leader || ps.Peers[1].Slot != 1 || ps.Peers[1].UniqueID != 2 || ps.Peers[1].Platform != "Steam" || !ps.Peers[1].IsRelay || ps.Peers[1].ConnectionType != "relay" || ps.Peers[1].RTTMs != 68 {
 		t.Fatalf("unexpected peer[1]: %+v", ps.Peers[1])
 	}
 	if ps.Peers[2].Local || ps.Peers[2].IsRelay || ps.Peers[2].ConnectionType != "direct" || ps.Peers[2].RTTMs != 19 {
@@ -179,6 +188,7 @@ func TestBridgeClientQuestMatchErrorCodes(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL)
+	c.memSnapshotFn = nil // isolate unit test from any live running GBFR process
 	ctx := context.Background()
 	req := JoinRequest{
 		LobbyID:          "lobby-uuid",
@@ -257,6 +267,7 @@ func TestBridgeClientHealthLargePayloadAndQMPinFormats(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL)
+	c.memSnapshotFn = nil // isolate unit test from any live running GBFR process
 	ctx := context.Background()
 
 	payload = fmt.Sprintf(

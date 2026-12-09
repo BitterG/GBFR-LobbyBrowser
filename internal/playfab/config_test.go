@@ -73,6 +73,50 @@ func TestParseRawLobby(t *testing.T) {
 	if _, err := json.Marshal(lb); err != nil {
 		t.Fatal(err)
 	}
+
+	// Verify explicit 0 -> Windows, 5 -> Switch 2, and omitted/null -> -1 (未知).
+	platCases := []struct {
+		name      string
+		s5        string
+		wantID    int
+		wantLabel string
+	}{
+		{
+			name:      "missing_platform",
+			s5:        `{"leader_name":"NoPlat"}`,
+			wantID:    -1,
+			wantLabel: "未知",
+		},
+		{
+			name:      "null_platform",
+			s5:        `{"leader_name":"NullPlat","leader_platform":null}`,
+			wantID:    -1,
+			wantLabel: "未知",
+		},
+		{
+			name:      "windows_zero",
+			s5:        `{"leader_name":"WinHost","leader_platform":0}`,
+			wantID:    0,
+			wantLabel: "Windows",
+		},
+		{
+			name:      "switch2_five",
+			s5:        `{"leader_name":"NS2Host","leader_platform":5}`,
+			wantID:    5,
+			wantLabel: "Switch 2",
+		},
+	}
+	for _, tc := range platCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ParseRawLobby(rawLobby{
+				LobbyID:    "test-" + tc.name,
+				SearchData: map[string]string{"string_key5": tc.s5},
+			})
+			if got.LeaderPlatform != tc.wantID || got.PlatformLabel != tc.wantLabel {
+				t.Fatalf("got (%d, %q), want (%d, %q)", got.LeaderPlatform, got.PlatformLabel, tc.wantID, tc.wantLabel)
+			}
+		})
+	}
 }
 
 type fakeTicketProvider struct{}

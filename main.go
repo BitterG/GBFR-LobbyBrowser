@@ -131,8 +131,12 @@ func (b *bridgeAdapter) GetPartyStatus(ctx context.Context) (*uiapp.PartySnapsho
 	for _, p := range st.Peers {
 		peers = append(peers, uiapp.PartyPeer{
 			Local:           p.Local,
+			Leader:          p.Leader,
+			Slot:            p.Slot,
 			EntityID:        p.EntityID,
 			Name:            p.Name,
+			InGameName:      p.InGameName,
+			PlatformName:    p.PlatformName,
 			Platform:        p.Platform,
 			UniqueID:        p.UniqueID,
 			RTTMs:           p.RTTMs,

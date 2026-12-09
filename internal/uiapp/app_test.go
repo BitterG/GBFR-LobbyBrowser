@@ -643,8 +643,10 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 		Peers: []PartyPeer{
 			{
 				Local:           true,
+				Slot:            1,
 				EntityID:        "LOCAL001",
 				Name:            "苦瓜",
+				InGameName:      "苦瓜",
 				Platform:        "Steam",
 				UniqueID:        1,
 				RTTMs:           -1,
@@ -653,8 +655,12 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 				ConnectionType:  "unknown",
 			},
 			{
+				Leader:          true,
+				Slot:            0,
 				EntityID:        "5678EF01",
 				Name:            "Vane",
+				InGameName:      "Vane",
+				PlatformName:    "vane_steam",
 				Platform:        "Steam",
 				UniqueID:        2,
 				RTTMs:           68,
@@ -663,6 +669,7 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 				ConnectionType:  "relay",
 			},
 			{
+				Slot:            2,
 				EntityID:        "ABCD1234",
 				Name:            "",
 				UniqueID:        3,
@@ -672,6 +679,7 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 				ConnectionType:  "direct",
 			},
 			{
+				Slot:            3,
 				EntityID:        "0123456789ABCDEF",
 				Name:            "",
 				Platform:        "PS5",
@@ -695,7 +703,7 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 		"4人",
 		"苦瓜 [Steam] (本机)",
 		"本地端点",
-		"Vane [Steam] #2",
+		"Vane [房主] [Steam]",
 		"68 ms",
 		"Azure 中继",
 		"ABCD1234 #3",
@@ -733,7 +741,7 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 	}
 
 	rowLabels := []string{
-		"Vane [Steam] #2",
+		"Vane [房主] [Steam]",
 		"ABCD1234 #3",
 		"01234567… [PS5] #4",
 		"苦瓜 [Steam] (本机)",
@@ -946,6 +954,11 @@ func TestFormatPeerLabelAndPlatform(t *testing.T) {
 		want string
 	}{
 		{
+			name: "local_in_game_name_leader_with_platform",
+			peer: PartyPeer{Local: true, Leader: true, InGameName: "苦瓜", PlatformName: "kugua_steam", Platform: "Steam", UniqueID: 1},
+			want: "苦瓜 [房主] [Steam] (本机)",
+		},
+		{
 			name: "local_named_with_platform",
 			peer: PartyPeer{Local: true, Name: "苦瓜", Platform: "Steam", UniqueID: 1},
 			want: "苦瓜 [Steam] (本机)",
@@ -956,29 +969,44 @@ func TestFormatPeerLabelAndPlatform(t *testing.T) {
 			want: "本机玩家 (本机)",
 		},
 		{
+			name: "remote_in_game_name_overrides_platform_name",
+			peer: PartyPeer{InGameName: "团长", Name: "legacy", PlatformName: "gran_ns2", Platform: "5", Leader: true, UniqueID: 2},
+			want: "团长 [房主] [Switch 2]",
+		},
+		{
+			name: "remote_platform_name_fallback",
+			peer: PartyPeer{PlatformName: "win_user", Platform: "0", UniqueID: 3},
+			want: "win_user [Windows]",
+		},
+		{
 			name: "remote_named_with_platform",
 			peer: PartyPeer{Name: "苦瓜", Platform: "Steam", UniqueID: 2},
-			want: "苦瓜 [Steam] #2",
+			want: "苦瓜 [Steam]",
 		},
 		{
 			name: "remote_numeric_platform",
 			peer: PartyPeer{Name: "Djeeta", Platform: "3", UniqueID: 4},
-			want: "Djeeta [PS5] #4",
+			want: "Djeeta [PS5]",
 		},
 		{
 			name: "remote_playstation4_platform",
 			peer: PartyPeer{Name: "Rackam", Platform: "PlayStation4", UniqueID: 7},
-			want: "Rackam [PS4] #7",
+			want: "Rackam [PS4]",
 		},
 		{
 			name: "remote_playstation5_platform",
 			peer: PartyPeer{Name: "Io", Platform: "PlayStation5", UniqueID: 8},
-			want: "Io [PS5] #8",
+			want: "Io [PS5]",
 		},
 		{
-			name: "remote_switch2_platform",
+			name: "remote_switch2_aliases",
 			peer: PartyPeer{Name: "Eugen", Platform: "Switch2", UniqueID: 9},
-			want: "Eugen [Switch2] #9",
+			want: "Eugen [Switch 2]",
+		},
+		{
+			name: "remote_ns2_alias",
+			peer: PartyPeer{Name: "Rosetta", Platform: "ns2", UniqueID: 10},
+			want: "Rosetta [Switch 2]",
 		},
 		{
 			name: "remote_long_entity_id",
@@ -995,6 +1023,11 @@ func TestFormatPeerLabelAndPlatform(t *testing.T) {
 			peer: PartyPeer{Name: "Narmaya", Platform: "PlayStation5", UniqueID: 0},
 			want: "Narmaya [PS5]",
 		},
+		{
+			name: "remote_connecting_raw_entity_zero_uid",
+			peer: PartyPeer{EntityID: "0123456789ABCDEF", UniqueID: 0},
+			want: "01234567…",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1007,17 +1040,19 @@ func TestFormatPeerLabelAndPlatform(t *testing.T) {
 
 func TestOrderOverlayPeersRegionShortAndAutoExpandHeight(t *testing.T) {
 	in := []PartyPeer{
-		{Local: true, EntityID: "LOCAL", Name: "Me", UniqueID: 1},
-		{EntityID: "PEND_A", Name: "PendingA", UniqueID: 0, ConnectionState: "connecting"},
-		{EntityID: "REM_4", Name: "Remote4", UniqueID: 4, RTTMs: 55},
-		{EntityID: "REM_2", Name: "Remote2", UniqueID: 2, RTTMs: 32},
-		{EntityID: "PEND_B", Name: "PendingB", UniqueID: 0, ConnectionState: "connecting"},
+		{Local: true, Slot: 0, EntityID: "LOCAL", Name: "Me", UniqueID: 1},
+		{Slot: -1, EntityID: "PEND_A", Name: "PendingA", UniqueID: 0, ConnectionState: "connecting"},
+		{Slot: 3, EntityID: "SLOT_3", Name: "Slot3", UniqueID: 5, RTTMs: 70},
+		{Slot: -1, EntityID: "REM_4", Name: "Remote4", UniqueID: 4, RTTMs: 55},
+		{Slot: 1, EntityID: "SLOT_1", Name: "Slot1", UniqueID: 6, RTTMs: 28},
+		{Slot: -1, EntityID: "REM_2", Name: "Remote2", UniqueID: 2, RTTMs: 32},
+		{Slot: -1, EntityID: "PEND_B", Name: "PendingB", UniqueID: 0, ConnectionState: "connecting"},
 	}
 	got, remoteCount := orderOverlayPeers(in)
-	if remoteCount != 4 {
-		t.Fatalf("remoteCount = %d, want 4", remoteCount)
+	if remoteCount != 6 {
+		t.Fatalf("remoteCount = %d, want 6", remoteCount)
 	}
-	wantOrder := []string{"Remote2", "Remote4", "PendingA", "PendingB", "Me"}
+	wantOrder := []string{"Slot1", "Slot3", "Remote2", "Remote4", "PendingA", "PendingB", "Me"}
 	if len(got) != len(wantOrder) {
 		t.Fatalf("len(ordered) = %d, want %d", len(got), len(wantOrder))
 	}
@@ -1028,6 +1063,30 @@ func TestOrderOverlayPeersRegionShortAndAutoExpandHeight(t *testing.T) {
 	}
 	if !got[len(got)-1].Local {
 		t.Fatalf("expected local peer at last index, got %+v", got[len(got)-1])
+	}
+
+	// Verify Switch 2 & Windows platform filter behavior in AppState.
+	filterApp := NewAppState(AppOptions{
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer filterApp.Shutdown()
+	filterApp.SetLobbies([]playfab.Lobby{
+		{LobbyID: "l-ns2", SessionID: "S1", QuestName: "NS2房", LeaderPlatform: 5, PlatformLabel: "Switch 2", MaxPlayers: 4, CurrentPlayers: 1},
+		{LobbyID: "l-win", SessionID: "S2", QuestName: "Win房", LeaderPlatform: 0, PlatformLabel: "Windows", MaxPlayers: 4, CurrentPlayers: 1},
+	}, 2)
+	if len(filterApp.viewLobbies) != 2 {
+		t.Fatalf("expected Switch 2 + Windows lobbies visible by default, got %d", len(filterApp.viewLobbies))
+	}
+	fTester := ui.NewTester(filterApp.View, 1260, 760)
+	if !fTester.HasText("Switch 2") {
+		t.Fatalf("expected Switch 2 filter checkbox and badge in UI")
+	}
+	if err := fTester.Click("Switch 2"); err != nil {
+		t.Fatalf("click Switch 2 filter checkbox failed: %v", err)
+	}
+	fTester.Frame()
+	if len(filterApp.viewLobbies) != 1 || filterApp.viewLobbies[0].LobbyID != "l-win" {
+		t.Fatalf("expected Switch 2 lobby filtered out when platSwitch unchecked, got %+v", filterApp.viewLobbies)
 	}
 
 	regionCases := map[string]string{

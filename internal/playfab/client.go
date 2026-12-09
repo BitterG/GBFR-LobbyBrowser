@@ -372,7 +372,7 @@ type findLobbiesResp struct {
 
 type leaderJSON struct {
 	LeaderName            string `json:"leader_name"`
-	LeaderPlatform        int    `json:"leader_platform"`
+	LeaderPlatform        *int   `json:"leader_platform"`
 	LeaderPlatformAccount string `json:"leader_platform_account_id"`
 	LeaderPlatformUser    string `json:"leader_platform_user_name"`
 	LobbyPassword         string `json:"lobby_password"`
@@ -457,6 +457,11 @@ func ParseRawLobby(raw rawLobby) Lobby {
 		leaderName = "未知玩家"
 	}
 
+	leaderPlatform := -1
+	if leader.LeaderPlatform != nil {
+		leaderPlatform = *leader.LeaderPlatform
+	}
+
 	return Lobby{
 		LobbyID:          raw.LobbyID,
 		SessionID:        sd["string_key2"],
@@ -481,8 +486,8 @@ func ParseRawLobby(raw rawLobby) Lobby {
 		Region:           region,
 		RegionLabel:      gamedata.RegionName(region),
 		LeaderName:       leaderName,
-		LeaderPlatform:   leader.LeaderPlatform,
-		PlatformLabel:    gamedata.PlatformName(leader.LeaderPlatform),
+		LeaderPlatform:   leaderPlatform,
+		PlatformLabel:    gamedata.PlatformName(leaderPlatform),
 		LeaderAccountID:  leader.LeaderPlatformAccount,
 		LeaderUserName:   leader.LeaderPlatformUser,
 		PlayStyle:        meta.PlayStyle,

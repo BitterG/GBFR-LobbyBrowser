@@ -88,14 +88,61 @@ func decodeQMPinFlag(raw json.RawMessage) (bool, error) {
 // PartyPeer describes an endpoint in the active PlayFab Party network.
 type PartyPeer struct {
 	Local           bool   `json:"local,omitempty"`
+	Leader          bool   `json:"leader,omitempty"`
+	Slot            int    `json:"slot"`
 	EntityID        string `json:"entity_id"`
 	Name            string `json:"name"`
+	InGameName      string `json:"in_game_name,omitempty"`
+	PlatformName    string `json:"platform_name,omitempty"`
 	Platform        string `json:"platform,omitempty"`
 	UniqueID        uint16 `json:"unique_id"`
 	RTTMs           int    `json:"rtt_ms"`
 	ConnectionState string `json:"connection_state"`
 	IsRelay         bool   `json:"is_relay"`
 	ConnectionType  string `json:"connection_type"`
+}
+
+// UnmarshalJSON defaults Slot to -1 when omitted or null (older plugin builds).
+func (p *PartyPeer) UnmarshalJSON(data []byte) error {
+	type rawPartyPeer struct {
+		Local           bool   `json:"local,omitempty"`
+		Leader          bool   `json:"leader,omitempty"`
+		Slot            *int   `json:"slot"`
+		EntityID        string `json:"entity_id"`
+		Name            string `json:"name"`
+		InGameName      string `json:"in_game_name,omitempty"`
+		PlatformName    string `json:"platform_name,omitempty"`
+		Platform        string `json:"platform,omitempty"`
+		UniqueID        uint16 `json:"unique_id"`
+		RTTMs           int    `json:"rtt_ms"`
+		ConnectionState string `json:"connection_state"`
+		IsRelay         bool   `json:"is_relay"`
+		ConnectionType  string `json:"connection_type"`
+	}
+	var raw rawPartyPeer
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	slot := -1
+	if raw.Slot != nil {
+		slot = *raw.Slot
+	}
+	*p = PartyPeer{
+		Local:           raw.Local,
+		Leader:          raw.Leader,
+		Slot:            slot,
+		EntityID:        raw.EntityID,
+		Name:            raw.Name,
+		InGameName:      raw.InGameName,
+		PlatformName:    raw.PlatformName,
+		Platform:        raw.Platform,
+		UniqueID:        raw.UniqueID,
+		RTTMs:           raw.RTTMs,
+		ConnectionState: raw.ConnectionState,
+		IsRelay:         raw.IsRelay,
+		ConnectionType:  raw.ConnectionType,
+	}
+	return nil
 }
 
 // PartyStatus describes the PlayFab Party telemetry snapshot reported by GET /party.
@@ -121,8 +168,10 @@ type JoinRequest struct {
 
 // Client talks to the in-process gbfr_join_bridge.dll loopback HTTP endpoint.
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
+	baseURL       string
+	httpClient    *http.Client
+	memSnapshotFn func() memoryNameSnapshot
+	identities    *peerIdentityCache
 }
 
 // NewClient creates a bridge client targeting baseURL (or GBFR_BRIDGE_URL / DefaultBridgeURL).
@@ -143,6 +192,8 @@ func NewClient(baseURL string) *Client {
 				DisableKeepAlives: true,
 			},
 		},
+		memSnapshotFn: readGameMemoryNames,
+		identities:    newPeerIdentityCache(),
 	}
 }
 
@@ -195,6 +246,15 @@ func (c *Client) GetPartyStatus(ctx context.Context) (*PartyStatus, error) {
 	}
 	if st.Peers == nil {
 		st.Peers = []PartyPeer{}
+	}
+	if st.InNetwork && len(st.Peers) > 0 {
+		if needsMemoryNameEnrichment(st.Peers) && c.memSnapshotFn != nil {
+			memSnap := c.memSnapshotFn()
+			st.Peers = enrichPeersFromMemory(st.Peers, st.LocalEntityID, memSnap)
+		}
+		if c.identities != nil {
+			st.Peers = c.identities.applyAndRemember(st.Peers, time.Now())
+		}
 	}
 	return &st, nil
 }

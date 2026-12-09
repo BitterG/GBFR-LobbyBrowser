@@ -105,6 +105,8 @@ func DifficultyFromQuestID(questID int, questRank int) string {
 // PlatformName maps GBFR leader_platform enum values to display labels.
 func PlatformName(p int) string {
 	switch p {
+	case 0:
+		return "Windows"
 	case 1:
 		return "Steam"
 	case 2:
@@ -113,8 +115,10 @@ func PlatformName(p int) string {
 		return "PS5"
 	case 4:
 		return "Xbox"
+	case 5:
+		return "Switch 2"
 	default:
-		if p <= 0 {
+		if p < 0 {
 			return "未知"
 		}
 		return fmt.Sprintf("平台%d", p)

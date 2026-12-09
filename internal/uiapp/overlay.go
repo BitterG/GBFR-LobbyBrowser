@@ -430,32 +430,43 @@ func overlayStatusInfo(snap *PartySnapshot, errText string) (string, ui.Color, u
 	return "已连接", ColOpenBg, ColOpenText
 }
 
-// orderOverlayPeers places remote teammates first (connected UniqueID > 0 sorted
-// by UniqueID, followed by connecting UniqueID == 0 peers in stable order) and
-// local endpoint(s) last so "(本机)" never pushes a remote teammate below the fold.
+// orderOverlayPeers places remote teammates first (sorted by known Slot 0..3
+// ascending, then connected UniqueID > 0 ascending, then connecting UniqueID == 0
+// in stable order) and local endpoint(s) last so "(本机)" never pushes a remote teammate below the fold.
 func orderOverlayPeers(peers []PartyPeer) ([]PartyPeer, int) {
-	remoteConn := make([]PartyPeer, 0, len(peers))
-	remotePending := make([]PartyPeer, 0, len(peers))
-	localPeers := make([]PartyPeer, 0, 1)
+	remote := make([]PartyPeer, 0, len(peers))
+	local := make([]PartyPeer, 0, 1)
 	for _, p := range peers {
-		switch {
-		case p.Local:
-			localPeers = append(localPeers, p)
-		case p.UniqueID > 0:
-			remoteConn = append(remoteConn, p)
-		default:
-			remotePending = append(remotePending, p)
+		if p.Local {
+			local = append(local, p)
+		} else {
+			remote = append(remote, p)
 		}
 	}
-	sort.SliceStable(remoteConn, func(i, j int) bool {
-		return remoteConn[i].UniqueID < remoteConn[j].UniqueID
+	sort.SliceStable(remote, func(i, j int) bool {
+		a, b := remote[i], remote[j]
+		aHasSlot := a.Slot >= 0
+		bHasSlot := b.Slot >= 0
+		if aHasSlot != bHasSlot {
+			return aHasSlot
+		}
+		if aHasSlot && a.Slot != b.Slot {
+			return a.Slot < b.Slot
+		}
+		aHasUID := a.UniqueID > 0
+		bHasUID := b.UniqueID > 0
+		if aHasUID != bHasUID {
+			return aHasUID
+		}
+		if aHasUID && a.UniqueID != b.UniqueID {
+			return a.UniqueID < b.UniqueID
+		}
+		return false
 	})
-	remoteCount := len(remoteConn) + len(remotePending)
 	ordered := make([]PartyPeer, 0, len(peers))
-	ordered = append(ordered, remoteConn...)
-	ordered = append(ordered, remotePending...)
-	ordered = append(ordered, localPeers...)
-	return ordered, remoteCount
+	ordered = append(ordered, remote...)
+	ordered = append(ordered, local...)
+	return ordered, len(remote)
 }
 
 func formatAzureRegion(region string) string {
@@ -543,14 +554,18 @@ func formatPeerPlatform(platform string) string {
 	switch strings.ToLower(p) {
 	case "":
 		return ""
+	case "0", "windows", "win":
+		return "Windows"
 	case "1", "steam":
 		return "Steam"
 	case "2", "ps4", "playstation4":
 		return "PS4"
 	case "3", "ps5", "playstation5":
 		return "PS5"
-	case "switch2":
-		return "Switch2"
+	case "4", "xbox":
+		return "Xbox"
+	case "5", "switch", "switch2", "switch 2", "ns2":
+		return "Switch 2"
 	default:
 		return p
 	}
@@ -565,37 +580,44 @@ func shortenEntityID(eid string) string {
 }
 
 func formatPeerLabel(peer PartyPeer) string {
-	name := strings.TrimSpace(peer.Name)
+	nickname := strings.TrimSpace(peer.InGameName)
+	if nickname == "" {
+		nickname = strings.TrimSpace(peer.Name)
+	}
+	if nickname == "" {
+		nickname = strings.TrimSpace(peer.PlatformName)
+	}
 	platform := formatPeerPlatform(peer.Platform)
+
+	hasRealName := nickname != ""
+	parts := make([]string, 0, 4)
 	if peer.Local {
-		base := name
-		if base == "" {
-			base = "本机玩家"
+		if hasRealName {
+			parts = append(parts, nickname)
+		} else {
+			parts = append(parts, "本机玩家")
 		}
-		if platform != "" {
-			return fmt.Sprintf("%s [%s] (本机)", base, platform)
+	} else {
+		switch {
+		case hasRealName:
+			parts = append(parts, nickname)
+		case shortenEntityID(peer.EntityID) != "":
+			parts = append(parts, shortenEntityID(peer.EntityID))
+		default:
+			parts = append(parts, "玩家")
 		}
-		return fmt.Sprintf("%s (本机)", base)
 	}
 
-	eid := shortenEntityID(peer.EntityID)
-	var base string
-	switch {
-	case name != "":
-		base = name
-	case eid != "":
-		base = eid
-	default:
-		base = "玩家"
-	}
-	if peer.UniqueID > 0 {
-		if platform != "" {
-			return fmt.Sprintf("%s [%s] #%d", base, platform, peer.UniqueID)
-		}
-		return fmt.Sprintf("%s #%d", base, peer.UniqueID)
+	if peer.Leader {
+		parts = append(parts, "[房主]")
 	}
 	if platform != "" {
-		return fmt.Sprintf("%s [%s]", base, platform)
+		parts = append(parts, "["+platform+"]")
 	}
-	return base
+	if peer.Local {
+		parts = append(parts, "(本机)")
+	} else if !hasRealName && peer.UniqueID > 0 {
+		parts = append(parts, fmt.Sprintf("#%d", peer.UniqueID))
+	}
+	return strings.Join(parts, " ")
 }

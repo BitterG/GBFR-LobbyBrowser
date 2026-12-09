@@ -33,8 +33,10 @@ var (
 	ColSteamText = ui.Hex("#7CC7FF")
 	ColPS5Bg     = ui.Hex("#1E2B57")
 	ColPS5Text   = ui.Hex("#9EB6FF")
-	ColPS4Bg     = ui.Hex("#232B47")
-	ColPS4Text   = ui.Hex("#A3B4E8")
+	ColPS4Bg      = ui.Hex("#232B47")
+	ColPS4Text    = ui.Hex("#A3B4E8")
+	ColSwitchBg   = ui.Hex("#4A1E24")
+	ColSwitchText = ui.Hex("#FF9E9E")
 
 	ColTypeQuestBg   = ui.Hex("#273046")
 	ColTypeQuestText = ui.Hex("#D9E4F5")
