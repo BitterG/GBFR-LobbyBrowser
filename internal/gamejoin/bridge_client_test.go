@@ -59,6 +59,9 @@ func TestBridgeClientHealthJoinAndParty(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			if r.URL.RawQuery != "lite=1" {
+				t.Errorf("expected GET /health?lite=1, got query %q", r.URL.RawQuery)
+			}
 			_ = json.NewEncoder(w).Encode(HealthStatus{
 				OK:           true,
 				Ready:        ready,
@@ -242,6 +245,9 @@ func TestBridgeClientHealthLargePayloadAndQMPinFormats(t *testing.T) {
 	var payload string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet && r.URL.Path == "/health" {
+			if r.URL.RawQuery != "lite=1" {
+				t.Errorf("expected GET /health?lite=1, got query %q", r.URL.RawQuery)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(payload))
 			return

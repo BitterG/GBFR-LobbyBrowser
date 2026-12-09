@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -70,6 +71,7 @@ func (a *AppState) SetOverlayEnabled(enabled bool) {
 		if a.overlayWin != nil {
 			a.overlayWin.SetOpacity(a.settings.OverlayOpacity)
 			a.overlayWin.Show()
+			a.ensureOverlayMinHeight()
 			a.overlayWin.Invalidate()
 		}
 		a.startOverlayPolling()
@@ -112,6 +114,41 @@ func (a *AppState) persistOverlaySize(w overlayWindowHandle) {
 	}
 }
 
+// minOverlayHeightForFourRows returns the minimum overlay window height needed
+// to render the header, 1-line summary, table header, and 4 party rows without clipping.
+func minOverlayHeightForFourRows(fontSize float64) int {
+	fs := config.ClampFontSize(fontSize)
+	h := int(math.Ceil(fs*11.5 + 68))
+	if h < config.MinOverlayHeight {
+		return config.MinOverlayHeight
+	}
+	return h
+}
+
+func (a *AppState) ensureOverlayMinHeight() {
+	minH := minOverlayHeightForFourRows(a.settings.FontSize)
+	if a.overlayWin != nil {
+		w, h := a.overlayWin.Size()
+		if w < config.MinOverlayWidth {
+			w = a.settings.OverlayWidth
+		}
+		if w < config.MinOverlayWidth {
+			w = config.DefaultOverlayWidth
+		}
+		if h > 0 && h < minH {
+			a.overlayWin.SetSize(w, minH)
+			a.settings.OverlayWidth = w
+			a.settings.OverlayHeight = minH
+			a.persistSettings()
+		}
+		return
+	}
+	if a.settings.OverlayHeight < minH {
+		a.settings.OverlayHeight = minH
+		a.persistSettings()
+	}
+}
+
 func (a *AppState) createDefaultOverlayWindow() overlayWindowHandle {
 	w := a.settings.OverlayWidth
 	if w < config.MinOverlayWidth {
@@ -120,6 +157,9 @@ func (a *AppState) createDefaultOverlayWindow() overlayWindowHandle {
 	h := a.settings.OverlayHeight
 	if h < config.MinOverlayHeight {
 		h = config.DefaultOverlayHeight
+	}
+	if minH := minOverlayHeightForFourRows(a.settings.FontSize); h < minH {
+		h = minH
 	}
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:             "GBFR 房间延迟监控",
@@ -240,7 +280,7 @@ func (a *AppState) OverlayView(c *ui.Context) {
 
 	ui.Column(c).Fill().Background(ColOverlayBg).Border(1, ColGoldDim).Radius(10).Children(func() {
 		// Draggable top bar + quick opacity/close controls
-		ui.Row(c).Background(ColHeaderBg).Padding(7, 10).Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Background(ColHeaderBg).Padding(5, 10).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Grow(1).Gap(8).AlignItems(ui.Center).DragWindow().Children(func() {
 				ui.Text(c, "GBFR 网络监控").FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft).SingleLine()
 				pillScaled(c, statusText, statusBg, statusFg, a.fontSize(-2))
@@ -262,8 +302,8 @@ func (a *AppState) OverlayView(c *ui.Context) {
 
 		ui.Box(c).Height(1).Background(ColGoldDim)
 
-		// Summary bar
-		a.renderOverlaySummary(c, statusText, statusFg)
+		// Compact 1-line summary bar
+		a.renderOverlaySummary(c)
 
 		ui.Box(c).Height(1).Background(ColBorder)
 
@@ -272,31 +312,33 @@ func (a *AppState) OverlayView(c *ui.Context) {
 	})
 }
 
-func (a *AppState) renderOverlaySummary(c *ui.Context, statusText string, statusFg ui.Color) {
+func (a *AppState) renderOverlaySummary(c *ui.Context) {
 	regionText := "—"
 	relayRTTText := "—"
 	relayRTTColor := ColSilver
+	playerCountText := "—"
 
 	if a.partySnapshot != nil && a.partySnapshot.InNetwork {
-		regionText = formatAzureRegion(a.partySnapshot.Region)
+		regionText = formatAzureRegionShort(a.partySnapshot.Region)
 		if a.partySnapshot.RelayRTTMs >= 0 {
 			relayRTTText = fmt.Sprintf("%d ms", a.partySnapshot.RelayRTTMs)
 			relayRTTColor = latencyColor(a.partySnapshot.RelayRTTMs)
 		}
+		playerCountText = fmt.Sprintf("%d人", len(a.partySnapshot.Peers))
 	}
 
-	ui.Row(c).Background(ColPanelBg).Padding(7, 12).Gap(14).Wrap().AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Background(ColPanelBg).Padding(5, 12).Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "分配区域:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
+			ui.Text(c, "区域:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
 			ui.Text(c, regionText).FontSize(a.fontSize(-1)).Bold().TextColor(ColIvory).SingleLine()
 		})
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "到中继延迟:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
+			ui.Text(c, "中继:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
 			ui.Text(c, relayRTTText).FontSize(a.fontSize(-1)).Bold().TextColor(relayRTTColor).SingleLine()
 		})
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "连接状态:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
-			ui.Text(c, statusText).FontSize(a.fontSize(-1)).Bold().TextColor(statusFg).SingleLine()
+			ui.Text(c, "人数:").FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
+			ui.Text(c, playerCountText).FontSize(a.fontSize(-1)).Bold().TextColor(ColIvory).SingleLine()
 		})
 	})
 }
@@ -328,15 +370,10 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 		return
 	}
 
-	remoteCount := 0
-	for _, peer := range snap.Peers {
-		if !peer.Local {
-			remoteCount++
-		}
-	}
+	orderedPeers, remoteCount := orderOverlayPeers(snap.Peers)
 
 	ui.Column(c).Grow(1).Children(func() {
-		ui.Row(c).Background(ColHeaderBg).Padding(5, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Background(ColHeaderBg).Padding(4, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "玩家").FontSize(a.fontSize(-2)).Bold().TextColor(ColSilver).Grow(1)
 			ui.Text(c, "延迟").FontSize(a.fontSize(-2)).Bold().TextColor(ColSilver).Width(64 * a.fontScale())
 			ui.Text(c, "连接状态").FontSize(a.fontSize(-2)).Bold().TextColor(ColSilver).Width(70 * a.fontScale())
@@ -345,12 +382,12 @@ func (a *AppState) renderOverlayPeers(c *ui.Context, statusText string) {
 
 		ui.Scroll(c).Grow(1).Children(func() {
 			ui.Column(c).Children(func() {
-				for idx, peer := range snap.Peers {
+				for idx, peer := range orderedPeers {
 					rowBg := ColWindowBg
 					if idx%2 == 1 {
 						rowBg = ColPanelBg
 					}
-					ui.Row(c).Background(rowBg).Padding(6, 12).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).Background(rowBg).Padding(4, 12).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, formatPeerLabel(peer)).
 							FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine().Grow(1)
 
@@ -393,6 +430,34 @@ func overlayStatusInfo(snap *PartySnapshot, errText string) (string, ui.Color, u
 	return "已连接", ColOpenBg, ColOpenText
 }
 
+// orderOverlayPeers places remote teammates first (connected UniqueID > 0 sorted
+// by UniqueID, followed by connecting UniqueID == 0 peers in stable order) and
+// local endpoint(s) last so "(本机)" never pushes a remote teammate below the fold.
+func orderOverlayPeers(peers []PartyPeer) ([]PartyPeer, int) {
+	remoteConn := make([]PartyPeer, 0, len(peers))
+	remotePending := make([]PartyPeer, 0, len(peers))
+	localPeers := make([]PartyPeer, 0, 1)
+	for _, p := range peers {
+		switch {
+		case p.Local:
+			localPeers = append(localPeers, p)
+		case p.UniqueID > 0:
+			remoteConn = append(remoteConn, p)
+		default:
+			remotePending = append(remotePending, p)
+		}
+	}
+	sort.SliceStable(remoteConn, func(i, j int) bool {
+		return remoteConn[i].UniqueID < remoteConn[j].UniqueID
+	})
+	remoteCount := len(remoteConn) + len(remotePending)
+	ordered := make([]PartyPeer, 0, len(peers))
+	ordered = append(ordered, remoteConn...)
+	ordered = append(ordered, remotePending...)
+	ordered = append(ordered, localPeers...)
+	return ordered, remoteCount
+}
+
 func formatAzureRegion(region string) string {
 	r := strings.TrimSpace(strings.ToLower(region))
 	if r == "" {
@@ -402,6 +467,17 @@ func formatAzureRegion(region string) string {
 		return fmt.Sprintf("%s (%s)", label, r)
 	}
 	return region
+}
+
+func formatAzureRegionShort(region string) string {
+	r := strings.TrimSpace(strings.ToLower(region))
+	if r == "" {
+		return "—"
+	}
+	if label, ok := azureRegionNames[r]; ok {
+		return label
+	}
+	return strings.TrimSpace(region)
 }
 
 func latencyColor(ms int) ui.Color {
@@ -512,8 +588,14 @@ func formatPeerLabel(peer PartyPeer) string {
 	default:
 		base = "玩家"
 	}
-	if platform != "" {
-		return fmt.Sprintf("%s [%s] #%d", base, platform, peer.UniqueID)
+	if peer.UniqueID > 0 {
+		if platform != "" {
+			return fmt.Sprintf("%s [%s] #%d", base, platform, peer.UniqueID)
+		}
+		return fmt.Sprintf("%s #%d", base, peer.UniqueID)
 	}
-	return fmt.Sprintf("%s #%d", base, peer.UniqueID)
+	if platform != "" {
+		return fmt.Sprintf("%s [%s]", base, platform)
+	}
+	return base
 }

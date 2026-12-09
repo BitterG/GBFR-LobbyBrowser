@@ -125,6 +125,13 @@ func (w *mockOverlayWindow) Size() (int, int) {
 	return w.width, w.height
 }
 
+func (w *mockOverlayWindow) SetSize(width, height int) {
+	w.mu.Lock()
+	w.width = width
+	w.height = height
+	w.mu.Unlock()
+}
+
 func sampleLobbies() []playfab.Lobby {
 	return []playfab.Lobby{
 		{
@@ -613,6 +620,7 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 		"本机玩家 (本机)",
 		"本机",
 		"本地端点",
+		"1人",
 		"等待其他联机成员接入…",
 	} {
 		if !tester.HasText(expected) {
@@ -679,8 +687,12 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 
 	for _, expected := range []string{
 		"已连接",
-		"日本东部 (japaneast)",
+		"区域:",
+		"日本东部",
+		"中继:",
 		"42 ms",
+		"人数:",
+		"4人",
 		"苦瓜 [Steam] (本机)",
 		"本地端点",
 		"Vane [Steam] #2",
@@ -697,9 +709,59 @@ func TestOverlayViewStatesAndControls(t *testing.T) {
 			t.Fatalf("expected connected overlay text %q", expected)
 		}
 	}
+	if tester.HasText("连接状态:") {
+		t.Fatalf("summary bar must not repeat 连接状态:")
+	}
 	if tester.HasText("等待其他联机成员接入…") {
 		t.Fatalf("did not expect waiting hint when remote peers are present")
 	}
+
+	// Verify 4 rows fit cleanly in 1-line summary + remote-first/local-last order at font_size 17 in 544x285.
+	app.SetFontSize(17)
+	hiTester := ui.NewTester(app.OverlayView, 544, 285)
+	hiTester.Frame()
+
+	rRegion, okR := hiTester.Find("区域:")
+	rRelay, okL := hiTester.Find("中继:")
+	rCount, okC := hiTester.Find("人数:")
+	if !okR || !okL || !okC {
+		t.Fatalf("expected 1-line summary labels at font 17 (ok=%v,%v,%v)", okR, okL, okC)
+	}
+	if math.Abs(float64(rRegion.Y-rRelay.Y)) > 4 || math.Abs(float64(rRegion.Y-rCount.Y)) > 4 {
+		t.Fatalf("expected summary bar to stay on 1 line at font 17, got Ys: region=%.1f relay=%.1f count=%.1f",
+			rRegion.Y, rRelay.Y, rCount.Y)
+	}
+
+	rowLabels := []string{
+		"Vane [Steam] #2",
+		"ABCD1234 #3",
+		"01234567… [PS5] #4",
+		"苦瓜 [Steam] (本机)",
+	}
+	var prevY float32 = -1
+	for _, label := range rowLabels {
+		rect, ok := hiTester.Find(label)
+		if !ok {
+			t.Fatalf("expected 4-row font 17 overlay to render %q", label)
+		}
+		if rect.Y <= prevY {
+			t.Fatalf("expected %q below previous row (Y=%.1f <= %.1f)", label, rect.Y, prevY)
+		}
+		if rect.Y+rect.H > 285 {
+			t.Fatalf("expected %q to fit inside 285px height without clipping, got bottom=%.1f", label, rect.Y+rect.H)
+		}
+		prevY = rect.Y
+	}
+
+	// Verify font_size 20 fits all 4 rows inside minOverlayHeightForFourRows(20).
+	app.SetFontSize(20)
+	h20 := minOverlayHeightForFourRows(20)
+	hiTester20 := ui.NewTester(app.OverlayView, 544, h20)
+	hiTester20.Frame()
+	if rect, ok := hiTester20.Find("苦瓜 [Steam] (本机)"); !ok || rect.Y+rect.H > float32(h20) {
+		t.Fatalf("expected 4th row to fit inside %dpx at font 20, ok=%v rect=%+v", h20, ok, rect)
+	}
+	app.SetFontSize(13)
 
 	// Quick opacity - / + buttons
 	if err := tester.Click("-"); err != nil {
@@ -928,6 +990,11 @@ func TestFormatPeerLabelAndPlatform(t *testing.T) {
 			peer: PartyPeer{UniqueID: 6},
 			want: "玩家 #6",
 		},
+		{
+			name: "remote_connecting_zero_unique_id",
+			peer: PartyPeer{Name: "Narmaya", Platform: "PlayStation5", UniqueID: 0},
+			want: "Narmaya [PS5]",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -935,5 +1002,78 @@ func TestFormatPeerLabelAndPlatform(t *testing.T) {
 				t.Fatalf("formatPeerLabel(%+v) = %q, want %q", tc.peer, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestOrderOverlayPeersRegionShortAndAutoExpandHeight(t *testing.T) {
+	in := []PartyPeer{
+		{Local: true, EntityID: "LOCAL", Name: "Me", UniqueID: 1},
+		{EntityID: "PEND_A", Name: "PendingA", UniqueID: 0, ConnectionState: "connecting"},
+		{EntityID: "REM_4", Name: "Remote4", UniqueID: 4, RTTMs: 55},
+		{EntityID: "REM_2", Name: "Remote2", UniqueID: 2, RTTMs: 32},
+		{EntityID: "PEND_B", Name: "PendingB", UniqueID: 0, ConnectionState: "connecting"},
+	}
+	got, remoteCount := orderOverlayPeers(in)
+	if remoteCount != 4 {
+		t.Fatalf("remoteCount = %d, want 4", remoteCount)
+	}
+	wantOrder := []string{"Remote2", "Remote4", "PendingA", "PendingB", "Me"}
+	if len(got) != len(wantOrder) {
+		t.Fatalf("len(ordered) = %d, want %d", len(got), len(wantOrder))
+	}
+	for i, wantName := range wantOrder {
+		if got[i].Name != wantName {
+			t.Fatalf("ordered[%d].Name = %q, want %q (full=%+v)", i, got[i].Name, wantName, got)
+		}
+	}
+	if !got[len(got)-1].Local {
+		t.Fatalf("expected local peer at last index, got %+v", got[len(got)-1])
+	}
+
+	regionCases := map[string]string{
+		"japanwest":     "日本西部",
+		"japaneast":     "日本东部",
+		"southeastasia": "新加坡/东南亚",
+		"":              "—",
+		"customregion":  "customregion",
+	}
+	for raw, want := range regionCases {
+		if got := formatAzureRegionShort(raw); got != want {
+			t.Fatalf("formatAzureRegionShort(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// Verify auto-expand on open and font scale-up without shrinking tall windows.
+	shortOverlay := &mockOverlayWindow{width: 544, height: 220}
+	app := NewAppState(AppOptions{
+		Settings: config.Settings{
+			FontSize:       17,
+			OverlayOpacity: 0.85,
+			OverlayWidth:   544,
+			OverlayHeight:  220,
+		},
+		SaveSettings: func(config.Settings) error { return nil },
+	})
+	defer app.Shutdown()
+	app.overlayFactory = func() overlayWindowHandle { return shortOverlay }
+
+	app.SetOverlayEnabled(true)
+	_, h17 := shortOverlay.Size()
+	if h17 < minOverlayHeightForFourRows(17) {
+		t.Fatalf("expected overlay height auto-expanded >= %d for font 17, got %d", minOverlayHeightForFourRows(17), h17)
+	}
+
+	app.SetFontSize(20)
+	_, h20 := shortOverlay.Size()
+	if h20 < minOverlayHeightForFourRows(20) {
+		t.Fatalf("expected overlay height auto-expanded >= %d for font 20, got %d", minOverlayHeightForFourRows(20), h20)
+	}
+
+	// Tall user-resized window must not be shrunk.
+	shortOverlay.SetSize(544, 420)
+	app.SetFontSize(13)
+	_, hTall := shortOverlay.Size()
+	if hTall != 420 {
+		t.Fatalf("expected tall overlay height 420 to stay untouched, got %d", hTall)
 	}
 }

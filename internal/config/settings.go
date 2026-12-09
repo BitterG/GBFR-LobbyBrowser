@@ -20,7 +20,7 @@ const (
 	MaxOverlayOpacity     = 1.0
 	DefaultOverlayWidth   = 440
 	MinOverlayWidth       = 320
-	DefaultOverlayHeight  = 260
+	DefaultOverlayHeight  = 300
 	MinOverlayHeight      = 160
 )
 

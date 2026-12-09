@@ -83,6 +83,7 @@ type overlayWindowHandle interface {
 	Invalidate()
 	SetOpacity(float64)
 	Size() (int, int)
+	SetSize(int, int)
 }
 
 // AppOptions configures AppState dependencies and platform hooks.
@@ -264,6 +265,9 @@ func (a *AppState) SetFontSize(sz float64) {
 		a.theme.FontSize = float32(clamped)
 	}
 	a.tableState.RowHeight = RowHeightForFontSize(clamped)
+	if a.overlayWin != nil {
+		a.ensureOverlayMinHeight()
+	}
 	a.persistSettings()
 	a.invalidateAll()
 }

@@ -10,7 +10,7 @@ import (
 
 func TestDefaultSettingsAndMissingFile(t *testing.T) {
 	def := DefaultSettings()
-	if def.FontSize != 13 || def.OverlayEnabled || def.OverlayOpacity != 0.85 || def.OverlayWidth != 440 || def.OverlayHeight != 260 {
+	if def.FontSize != 13 || def.OverlayEnabled || def.OverlayOpacity != 0.85 || def.OverlayWidth != 440 || def.OverlayHeight != 300 {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 

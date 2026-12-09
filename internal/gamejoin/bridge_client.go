@@ -178,10 +178,10 @@ func (c *Client) doGetJSON(ctx context.Context, path, httpErrPrefix, decodeErrPr
 	return nil
 }
 
-// CheckHealth probes GET /health on the companion plugin.
+// CheckHealth probes GET /health?lite=1 on the companion plugin.
 func (c *Client) CheckHealth(ctx context.Context) (*HealthStatus, error) {
 	var st HealthStatus
-	if err := c.doGetJSON(ctx, "/health", "插件健康检查异常", "解析插件健康状态失败", 512*1024, &st); err != nil {
+	if err := c.doGetJSON(ctx, "/health?lite=1", "插件健康检查异常", "解析插件健康状态失败", 512*1024, &st); err != nil {
 		return nil, err
 	}
 	return &st, nil
