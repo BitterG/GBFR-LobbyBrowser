@@ -17,6 +17,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -93,10 +94,10 @@ struct GameRichPresenceJoinRequested_t {
 using JoinCallbackFn = void(__fastcall*)(void*, const GameRichPresenceJoinRequested_t*);
 
 constexpr uint32_t kJoinCallbackID = 0x151;
-constexpr const char* kBridgeBuild = "2026-12-09.1";
+constexpr const char* kBridgeBuild = "2026-12-09.2";
 constexpr uint16_t kBridgePort = 28810;
 constexpr DWORD kErrDeviceNotConnected = 1167;
-constexpr ULONGLONG kPartySampleIntervalMs = 500;
+constexpr ULONGLONG kPartySampleIntervalMs = 1000;
 constexpr ULONGLONG kPartyStaleTimeoutMs = 2500;
 constexpr ULONGLONG kQuestJoinWaitTimeoutMs = 20000;
 constexpr ULONGLONG kQuestPinSafetyTtlMs = 180000;
@@ -330,6 +331,7 @@ std::atomic<bool> g_key17Held{false};
 std::atomic<bool> g_snapUiFlowOpen{false};
 std::atomic<int32_t> g_snapHudState{-1};
 uint32_t g_pinWaitTicks = 0;
+uint32_t g_lastRetryCappedSearchHits = 0;
 ULONGLONG g_pinWaitDeadlineMs = 0;
 ULONGLONG g_pinArmedAtMs = 0;
 uint8_t g_savedMatchParams[24]{};
@@ -391,8 +393,83 @@ bool g_diagLastReqOK = false;
 std::string g_diagLastReqError;
 
 std::string g_cachedPartyJson;
-ULONGLONG g_lastPartyCallMs = 0;
-ULONGLONG g_lastPartySampleMs = 0;
+std::atomic<ULONGLONG> g_lastPartyCallMs{0};
+std::atomic<ULONGLONG> g_lastPartySampleMs{0};
+std::atomic<ULONGLONG> g_probeActiveUntilMs{0};
+std::atomic<ULONGLONG> g_partyPollUntilMs{0};
+
+inline bool IsProbeActive(ULONGLONG now) {
+    return now < g_probeActiveUntilMs.load(std::memory_order_relaxed);
+}
+
+struct ExeReadableRange {
+    uintptr_t start;
+    uintptr_t end;
+};
+constexpr int kMaxExeReadableRanges = 16;
+uintptr_t g_exeBase = 0;
+uintptr_t g_exeEnd = 0;
+ExeReadableRange g_exeReadableRanges[kMaxExeReadableRanges]{};
+int g_exeReadableRangeCount = 0;
+
+void InitExeImageBounds() {
+    if (g_exeBase != 0 && g_exeEnd > g_exeBase) {
+        return;
+    }
+    uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (!base) {
+        return;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0) {
+        return;
+    }
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    int count = 0;
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections && count < kMaxExeReadableRanges; ++i) {
+        if ((sec[i].Characteristics & IMAGE_SCN_MEM_READ) == 0 ||
+            (sec[i].Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0) {
+            continue;
+        }
+        size_t sz = sec[i].Misc.VirtualSize > sec[i].SizeOfRawData
+                        ? sec[i].Misc.VirtualSize
+                        : sec[i].SizeOfRawData;
+        if (sz == 0) {
+            continue;
+        }
+        uintptr_t s = base + sec[i].VirtualAddress;
+        uintptr_t e = s + sz;
+        if (e > s) {
+            g_exeReadableRanges[count].start = s;
+            g_exeReadableRanges[count].end = e;
+            ++count;
+        }
+    }
+    g_exeReadableRangeCount = count;
+    g_exeBase = base;
+    g_exeEnd = base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+}
+
+inline bool IsInExeImage(const void* ptr, size_t size) {
+    if (!ptr || g_exeBase == 0 || g_exeEnd <= g_exeBase) {
+        return false;
+    }
+    uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
+    uintptr_t end = start + size;
+    if (end < start || start < g_exeBase || end > g_exeEnd) {
+        return false;
+    }
+    for (int i = 0; i < g_exeReadableRangeCount; ++i) {
+        if (start >= g_exeReadableRanges[i].start && end <= g_exeReadableRanges[i].end) {
+            return true;
+        }
+    }
+    return false;
+}
 
 HANDLE g_workerThread = nullptr;
 SOCKET g_listenSock = INVALID_SOCKET;
@@ -413,6 +490,9 @@ bool IsValidSessionID(const char* s) {
 bool IsReadableRange(const void* ptr, size_t size) {
     if (!ptr) return false;
     if (size == 0) return true;
+    if (IsInExeImage(ptr, size)) {
+        return true;
+    }
     uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
     uintptr_t end = start + size;
     if (end < start) return false;
@@ -491,8 +571,25 @@ struct PeerIdentity {
 
 CRITICAL_SECTION g_peerMetaLock;
 bool g_peerMetaLockInit = false;
-void* g_peerMetaLobby = nullptr;
+constexpr size_t kMaxPeerMetaEntries = 256;
 std::unordered_map<std::string, PeerIdentity> g_peerMetaByEntityId;
+std::string g_lastIdContainer;
+
+std::string NormalizeEntityId(const std::string& raw) {
+    if (raw.empty()) {
+        return {};
+    }
+    size_t start = 0;
+    while (start + 1 < raw.size() && raw[start] == '0') {
+        ++start;
+    }
+    std::string out;
+    out.reserve(raw.size() - start);
+    for (size_t i = start; i < raw.size(); ++i) {
+        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(raw[i]))));
+    }
+    return out;
+}
 
 bool ExtractEntityIdFromMember(const void* member, std::string& outId) {
     outId.clear();
@@ -517,45 +614,125 @@ bool ExtractEntityIdFromMember(const void* member, std::string& outId) {
     return true;
 }
 
-void RecordPeerMeta(void* lobby, const std::string& entityId, const std::string& key, const std::string& value) {
+// Persistent session-wide entityId -> {name, platform} cache (never wiped on PartyCleanup/lobby switch).
+void RecordPeerMetaField(const std::string& entityId, bool isName, const std::string& value, ULONGLONG now) {
     if (!g_peerMetaLockInit || entityId.empty()) {
         return;
     }
-    bool isName = (key == "member_platform_user_name");
-    bool isPlatform = (key == "member_platform");
-    if (!isName && !isPlatform) {
+    std::string normKey = NormalizeEntityId(entityId);
+    if (normKey.empty()) {
         return;
     }
-    ULONGLONG now = GetTickCount64();
     EnterCriticalSection(&g_peerMetaLock);
-    if (lobby && g_peerMetaLobby && g_peerMetaLobby != lobby) {
-        g_peerMetaByEntityId.clear();
+    auto it = g_peerMetaByEntityId.find(normKey);
+    if (it == g_peerMetaByEntityId.end()) {
+        if (g_peerMetaByEntityId.size() >= kMaxPeerMetaEntries) {
+            auto oldest = g_peerMetaByEntityId.begin();
+            for (auto jt = g_peerMetaByEntityId.begin(); jt != g_peerMetaByEntityId.end(); ++jt) {
+                if (jt->second.updatedMs < oldest->second.updatedMs) {
+                    oldest = jt;
+                }
+            }
+            if (oldest != g_peerMetaByEntityId.end()) {
+                g_peerMetaByEntityId.erase(oldest);
+            }
+        }
+        it = g_peerMetaByEntityId.emplace(normKey, PeerIdentity{}).first;
     }
-    if (lobby) {
-        g_peerMetaLobby = lobby;
-    }
-    if (g_peerMetaByEntityId.size() >= 64 &&
-        g_peerMetaByEntityId.find(entityId) == g_peerMetaByEntityId.end()) {
-        g_peerMetaByEntityId.clear();
-    }
-    PeerIdentity& entry = g_peerMetaByEntityId[entityId];
     if (isName) {
-        entry.name = value;
-    } else if (isPlatform) {
-        entry.platform = value;
+        if (!value.empty() || it->second.name.empty()) {
+            it->second.name = value;
+        }
+    } else {
+        if (!value.empty() || it->second.platform.empty()) {
+            it->second.platform = value;
+        }
     }
-    entry.updatedMs = now;
+    it->second.updatedMs = now;
     LeaveCriticalSection(&g_peerMetaLock);
 }
 
-void ClearPeerMetaCache() {
+void RecordPeerMeta(const std::string& entityId, const std::string& key, const std::string& value) {
+    if (key == "member_platform_user_name") {
+        RecordPeerMetaField(entityId, true, value, GetTickCount64());
+    } else if (key == "member_platform") {
+        RecordPeerMetaField(entityId, false, value, GetTickCount64());
+    }
+}
+
+void RecordIdContainer(const std::string& idContainer) {
     if (!g_peerMetaLockInit) {
         return;
     }
     EnterCriticalSection(&g_peerMetaLock);
-    g_peerMetaByEntityId.clear();
-    g_peerMetaLobby = nullptr;
+    g_lastIdContainer = idContainer;
     LeaveCriticalSection(&g_peerMetaLock);
+}
+
+void ClearIdContainer() {
+    if (!g_peerMetaLockInit) {
+        return;
+    }
+    EnterCriticalSection(&g_peerMetaLock);
+    g_lastIdContainer.clear();
+    LeaveCriticalSection(&g_peerMetaLock);
+}
+
+// Parses lobby property "id_container" ("<total> 0:<eid0>:<flag0> 1:<eid1>:<flag1> ...")
+// and extracts active slot entity IDs where <eid> is non-empty and <flag> != 0.
+std::vector<std::string> ParseIdContainerEntityIds(const std::string& raw) {
+    std::vector<std::string> result;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        while (pos < raw.size() && std::isspace(static_cast<unsigned char>(raw[pos]))) {
+            ++pos;
+        }
+        if (pos >= raw.size()) {
+            break;
+        }
+        size_t end = pos;
+        while (end < raw.size() && !std::isspace(static_cast<unsigned char>(raw[end]))) {
+            ++end;
+        }
+        size_t len = end - pos;
+        std::string tok = raw.substr(pos, len);
+        pos = end;
+
+        size_t c1 = tok.find(':');
+        if (c1 == std::string::npos) {
+            continue;
+        }
+        size_t c2 = tok.find(':', c1 + 1);
+        if (c2 == std::string::npos) {
+            continue;
+        }
+        std::string eid = tok.substr(c1 + 1, c2 - c1 - 1);
+        std::string flagStr = tok.substr(c2 + 1);
+        if (eid.empty() || eid.size() > 64 || flagStr.empty()) {
+            continue;
+        }
+        char* flagEnd = nullptr;
+        long flagVal = std::strtol(flagStr.c_str(), &flagEnd, 10);
+        if (flagEnd == flagStr.c_str() || flagVal == 0) {
+            continue;
+        }
+        bool validEid = true;
+        bool allZero = true;
+        for (unsigned char ch : eid) {
+            if (ch < 0x21 || ch > 0x7E) {
+                validEid = false;
+                break;
+            }
+            if (ch != '0') {
+                allZero = false;
+            }
+        }
+        if (!validEid || allZero) {
+            continue;
+        }
+        result.push_back(eid);
+    }
+    return result;
 }
 
 // --- Lobby / room departure probe ------------------------------------------
@@ -717,6 +894,20 @@ void RecordProp(PropSample* table, const char* key, const char* value, int32_t h
 
 int32_t __fastcall HookedGetLobbyProperty(void* lobby, const char* key, const char** value) {
     int32_t hr = g_origGetLobbyProp ? g_origGetLobbyProp(lobby, key, value) : -1;
+    ULONGLONG now = GetTickCount64();
+    bool probeOn = IsProbeActive(now);
+
+    if (hr >= 0 && key && key[0] == 'i' && std::strcmp(key, "id_container") == 0 &&
+        value && *value) {
+        std::string idContainerStr;
+        if (SafeReadCString(*value, 512, idContainerStr, false) && !idContainerStr.empty()) {
+            RecordIdContainer(idContainerStr);
+        }
+    }
+    if (!probeOn) {
+        return hr;
+    }
+
     g_lobbyPropCalls.fetch_add(1, std::memory_order_relaxed);
     const char* text = nullptr;
     if (hr >= 0 && value && IsReadableRange(value, sizeof(void*))) {
@@ -732,6 +923,9 @@ int32_t __fastcall HookedGetLobbyProperty(void* lobby, const char* key, const ch
 
 int32_t __fastcall HookedGetSearchProperty(void* lobby, const char* key, const char** value) {
     int32_t hr = g_origGetSearchProp ? g_origGetSearchProp(lobby, key, value) : -1;
+    if (!IsProbeActive(GetTickCount64())) {
+        return hr;
+    }
     g_searchPropCalls.fetch_add(1, std::memory_order_relaxed);
     const char* text = nullptr;
     if (hr >= 0 && value && IsReadableRange(value, sizeof(void*))) {
@@ -755,6 +949,25 @@ int32_t __fastcall HookedGetMemberProperty(void* lobby, void* member, const char
     int32_t hr = g_origGetMemberProp
         ? g_origGetMemberProp(lobby, member, key, value)
         : -1;
+    ULONGLONG now = GetTickCount64();
+    bool probeOn = IsProbeActive(now);
+
+    if (!probeOn) {
+        if (hr >= 0 && member && key && key[0] == 'm' && value && *value) {
+            bool isName = (std::strcmp(key, "member_platform_user_name") == 0);
+            bool isPlatform = !isName && (std::strcmp(key, "member_platform") == 0);
+            if (isName || isPlatform) {
+                std::string entityId;
+                std::string valStr;
+                if (ExtractEntityIdFromMember(member, entityId) &&
+                    SafeReadCString(*value, 128, valStr, false)) {
+                    RecordPeerMetaField(entityId, isName, valStr, now);
+                }
+            }
+        }
+        return hr;
+    }
+
     g_memberPropCalls.fetch_add(1, std::memory_order_relaxed);
 
     std::string keyStr;
@@ -775,7 +988,7 @@ int32_t __fastcall HookedGetMemberProperty(void* lobby, void* member, const char
     std::string entityId;
     bool hasEntityId = (hr >= 0) && ExtractEntityIdFromMember(member, entityId);
     if (hasEntityId && hasVal && !keyStr.empty()) {
-        RecordPeerMeta(lobby, entityId, keyStr, valStr);
+        RecordPeerMeta(entityId, keyStr, valStr);
     }
 
     // Keep one entry per member: suffix the key with the member id (or handle fallback).
@@ -791,8 +1004,7 @@ int32_t __fastcall HookedGetMemberProperty(void* lobby, void* member, const char
                   keyStr.empty() ? "?" : keyStr.c_str(), handleSuffix);
     RecordProp(g_memberProps, keyWithMember, hasVal ? valStr.c_str() : nullptr, hr);
 
-    // 成员实体首次出现时，把该成员的全部属性 key 列出来并逐个取值。
-    // 这样即使游戏自己只读部分 member_platform_*，我们也能捕获完整昵称与平台信息。
+    // Probe-only: enumerate all property keys once per member entity.
     if (hr >= 0 && member && lobby && g_origGetMemberProp) {
         char dedupKey[65];
         if (hasEntityId) {
@@ -852,7 +1064,7 @@ int32_t __fastcall HookedGetMemberProperty(void* lobby, void* member, const char
                             continue;
                         }
                         if (hasEntityId) {
-                            RecordPeerMeta(lobby, entityId, propKeyStr, propValStr);
+                            RecordPeerMeta(entityId, propKeyStr, propValStr);
                         }
                         char enumKey[56];
                         std::snprintf(enumKey, sizeof(enumKey), "%s%s", propKeyStr.c_str(), handleSuffix);
@@ -870,46 +1082,54 @@ int32_t __fastcall HookedStartProcessingLobbyStateChanges(
     uint32_t* count,
     const void* const** changes) {
     int32_t hr = g_origStartLobbySC ? g_origStartLobbySC(handle, count, changes) : -1;
-    if (hr >= 0 && count && IsReadableRange(count, sizeof(uint32_t)) && g_probeLockInit) {
-        uint32_t n = *count;
-        g_lobbyScCalls.fetch_add(1, std::memory_order_relaxed);
-        g_lobbyScTotal.fetch_add(n, std::memory_order_relaxed);
-        uint32_t capped = n > 64 ? 64 : n;
-        if (changes && IsReadableRange(changes, static_cast<size_t>(capped) * sizeof(void*))) {
-            EnterCriticalSection(&g_probeLock);
-            for (uint32_t i = 0; i < capped; ++i) {
-                const void* sc = changes[i];
-                if (!sc || !IsReadableRange(sc, sizeof(int32_t))) {
-                    continue;
+    if (hr < 0 || !count) {
+        return hr;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!IsProbeActive(now) || !g_probeLockInit) {
+        return hr;
+    }
+    uint32_t n = *count;
+    g_lobbyScCalls.fetch_add(1, std::memory_order_relaxed);
+    if (n == 0) {
+        return hr;
+    }
+    g_lobbyScTotal.fetch_add(n, std::memory_order_relaxed);
+    uint32_t capped = n > 64 ? 64 : n;
+    if (changes && IsReadableRange(changes, static_cast<size_t>(capped) * sizeof(void*))) {
+        EnterCriticalSection(&g_probeLock);
+        for (uint32_t i = 0; i < capped; ++i) {
+            const void* sc = changes[i];
+            if (!sc || !IsReadableRange(sc, sizeof(int32_t))) {
+                continue;
+            }
+            int32_t type = 0;
+            std::memcpy(&type, sc, sizeof(type));
+            if (type >= 0 && type < kScTypes) {
+                g_lobbyScHist[type]++;
+            }
+            if (type >= 0 && type <= 15 && IsReadableRange(sc, kLobbyScBytes)) {
+                LobbyScSample sample{};
+                sample.t = now;
+                sample.type = type;
+                std::memcpy(sample.bytes, sc, kLobbyScBytes);
+                bool duplicate = false;
+                if (g_lobbyScSampleCount > 0) {
+                    const LobbyScSample& prev =
+                        g_lobbyScSamples[(g_lobbyScSampleNext + kLobbyScCap - 1) % kLobbyScCap];
+                    duplicate = prev.type == sample.type &&
+                                std::memcmp(prev.bytes, sample.bytes, kLobbyScBytes) == 0;
                 }
-                int32_t type = 0;
-                std::memcpy(&type, sc, sizeof(type));
-                if (type >= 0 && type < kScTypes) {
-                    g_lobbyScHist[type]++;
-                }
-                if (type >= 0 && type <= 15 && IsReadableRange(sc, kLobbyScBytes)) {
-                    LobbyScSample sample{};
-                    sample.t = GetTickCount64();
-                    sample.type = type;
-                    std::memcpy(sample.bytes, sc, kLobbyScBytes);
-                    bool duplicate = false;
-                    if (g_lobbyScSampleCount > 0) {
-                        const LobbyScSample& prev =
-                            g_lobbyScSamples[(g_lobbyScSampleNext + kLobbyScCap - 1) % kLobbyScCap];
-                        duplicate = prev.type == sample.type &&
-                                    std::memcmp(prev.bytes, sample.bytes, kLobbyScBytes) == 0;
-                    }
-                    if (!duplicate) {
-                        g_lobbyScSamples[g_lobbyScSampleNext] = sample;
-                        g_lobbyScSampleNext = (g_lobbyScSampleNext + 1) % kLobbyScCap;
-                        if (g_lobbyScSampleCount < kLobbyScCap) {
-                            g_lobbyScSampleCount++;
-                        }
+                if (!duplicate) {
+                    g_lobbyScSamples[g_lobbyScSampleNext] = sample;
+                    g_lobbyScSampleNext = (g_lobbyScSampleNext + 1) % kLobbyScCap;
+                    if (g_lobbyScSampleCount < kLobbyScCap) {
+                        g_lobbyScSampleCount++;
                     }
                 }
             }
-            LeaveCriticalSection(&g_probeLock);
         }
+        LeaveCriticalSection(&g_probeLock);
     }
     return hr;
 }
@@ -1834,17 +2054,10 @@ void* FindHudQuestReadyController() {
 
 // Main thread only: holds netCtx+0x270 config key 17 at 0 for the full MatchingImpl lifecycle.
 void HoldConfigKey17Zero() {
-    if (g_hasSavedKey17) {
-        if (g_savedKey17Node && IsReadableRange(reinterpret_cast<const void*>(g_savedKey17Node), 0x20) &&
-            *reinterpret_cast<const uint8_t*>(g_savedKey17Node + 0x10) == 17) {
-            *reinterpret_cast<int64_t*>(g_savedKey17Node + 0x18) = 0;
-            g_key17Held.store(true, std::memory_order_release);
-            return;
-        }
-        g_savedKey17Node = 0;
-        g_savedKey17Val = 0;
-        g_hasSavedKey17 = false;
-        g_key17Held.store(false, std::memory_order_release);
+    if (g_hasSavedKey17 && g_savedKey17Node != 0) {
+        *reinterpret_cast<int64_t*>(g_savedKey17Node + 0x18) = 0;
+        g_key17Held.store(true, std::memory_order_release);
+        return;
     }
     if (!g_ppNetworkCtx || !IsReadableRange(g_ppNetworkCtx, sizeof(uintptr_t))) {
         return;
@@ -2284,12 +2497,13 @@ uintptr_t __fastcall HookedJoinLobbyMethod(void* lobbySubObj, uint8_t* joinReq) 
 
 uint64_t __fastcall HookedQuickMatchTick(void* fsm, int32_t state, uint32_t substate) {
     bool pinActive = g_pinActive.load(std::memory_order_acquire);
-    if (pinActive) {
-        g_pinLastState.store(state, std::memory_order_release);
-        g_pinLastSubstate.store(static_cast<int32_t>(substate), std::memory_order_release);
+    if (!pinActive) {
+        return g_origQuickMatchTick ? g_origQuickMatchTick(fsm, state, substate) : 0;
     }
+    g_pinLastState.store(state, std::memory_order_release);
+    g_pinLastSubstate.store(static_cast<int32_t>(substate), std::memory_order_release);
 
-    if (pinActive && fsm && IsReadableRange(fsm, 0x38)) {
+    if (fsm) {
         auto capMatchingRetries = [](uint32_t maxRetries) {
             if (!g_ppJoinLobbyMgr || !IsReadableRange(g_ppJoinLobbyMgr, sizeof(uintptr_t))) {
                 return;
@@ -2313,7 +2527,16 @@ uint64_t __fastcall HookedQuickMatchTick(void* fsm, int32_t state, uint32_t subs
 
         if (state == 0) {
             // Keep config key 17 zeroed before Online/LobbyPlayFab initialization if already populated.
-            HoldConfigKey17Zero();
+            if (g_hasSavedKey17 && g_savedKey17Node != 0) {
+                HoldConfigKey17Zero();
+            } else {
+                static ULONGLONG lastKey17ScanMs = 0;
+                ULONGLONG now = GetTickCount64();
+                if (lastKey17ScanMs == 0 || now < lastKey17ScanMs || now - lastKey17ScanMs >= 100) {
+                    lastKey17ScanMs = now;
+                    HoldConfigKey17Zero();
+                }
+            }
         } else if (state == 1 && substate == 2) {
             capMatchingRetries(1);
             if (g_ppGameMgr && IsReadableRange(g_ppGameMgr, sizeof(uintptr_t))) {
@@ -2325,7 +2548,9 @@ uint64_t __fastcall HookedQuickMatchTick(void* fsm, int32_t state, uint32_t subs
             // Hold config key 17 at 0 across the entire MatchingImpl lifecycle until postState == -1.
             HoldConfigKey17Zero();
         } else if (state == 1 && substate == 4) {
-            if (g_pinSearchHits.load(std::memory_order_acquire) > 0) {
+            uint32_t searchHits = g_pinSearchHits.load(std::memory_order_acquire);
+            if (searchHits > 0 && searchHits != g_lastRetryCappedSearchHits) {
+                g_lastRetryCappedSearchHits = searchHits;
                 capMatchingRetries(0);
             }
         } else if (state == 3 && substate == 2) {
@@ -2342,19 +2567,26 @@ uint64_t __fastcall HookedQuickMatchTick(void* fsm, int32_t state, uint32_t subs
 
     uint64_t ret = g_origQuickMatchTick ? g_origQuickMatchTick(fsm, state, substate) : 0;
 
-    // Early HTTP 200 handoff as soon as PlayFab Lobby join completes (without disarming g_pinActive!).
-    if (pinActive && !g_pinHttpSignaled.load(std::memory_order_acquire) &&
-        g_pinJoinHits.load(std::memory_order_acquire) > 0 && IsInPlayFabLobby()) {
-        g_pinJoinedLobby.store(true, std::memory_order_release);
-        g_pinHttpSignaled.store(true, std::memory_order_release);
-        g_pinFinalRes.store(0, std::memory_order_release);
-        if (g_pinDoneEvent) {
-            SetEvent(g_pinDoneEvent);
+    // Early HTTP 200 handoff as soon as PlayFab Lobby join completes (throttled 100ms, without disarming g_pinActive!).
+    if (!g_pinHttpSignaled.load(std::memory_order_acquire) &&
+        g_pinJoinHits.load(std::memory_order_acquire) > 0) {
+        static ULONGLONG lastLobbyPollMs = 0;
+        ULONGLONG now = GetTickCount64();
+        if (lastLobbyPollMs == 0 || now < lastLobbyPollMs || now - lastLobbyPollMs >= 100) {
+            lastLobbyPollMs = now;
+            if (IsInPlayFabLobby()) {
+                g_pinJoinedLobby.store(true, std::memory_order_release);
+                g_pinHttpSignaled.store(true, std::memory_order_release);
+                g_pinFinalRes.store(0, std::memory_order_release);
+                if (g_pinDoneEvent) {
+                    SetEvent(g_pinDoneEvent);
+                }
+            }
         }
     }
 
     // True pin disarm only when QuickMatchStateHost exits (postState == -1).
-    if (pinActive && fsm && IsReadableRange(fsm, 0x18)) {
+    if (fsm) {
         int32_t postState = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(fsm) + 0x10);
         if (postState == -1) {
             int32_t finalRes = *reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(fsm) + 0x08);
@@ -2772,17 +3004,28 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
     PartyNetworkHandle net = nullptr;
     uint32_t epCount = 0;
     PartyEndpointHandle* eps = nullptr;
+    bool bestHasLocal = false;
     for (uint32_t i = 0; i < netCount; ++i) {
         if (!nets[i]) continue;
         uint32_t cnt = 0;
         PartyEndpointHandle* list = nullptr;
         if (g_partyProcs.getEndpoints(nets[i], &cnt, &list) == kPartyErrorSuccess && cnt > 0 && list) {
-            net = nets[i];
-            epCount = cnt;
-            eps = list;
-            break;
-        }
-        if (!net) {
+            bool hasLocal = false;
+            for (uint32_t j = 0; j < cnt; ++j) {
+                if (!list[j]) continue;
+                uint8_t isLocal = 0;
+                if (g_partyProcs.endpointIsLocal(list[j], &isLocal) == kPartyErrorSuccess && isLocal != 0) {
+                    hasLocal = true;
+                    break;
+                }
+            }
+            if (!net || cnt > epCount || (cnt == epCount && hasLocal && !bestHasLocal)) {
+                net = nets[i];
+                epCount = cnt;
+                eps = list;
+                bestHasLocal = hasLocal;
+            }
+        } else if (!net) {
             net = nets[i];
         }
     }
@@ -2825,14 +3068,27 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
     }
 
     std::unordered_map<std::string, PeerIdentity> peerMetaSnap;
+    std::string idContainerSnap;
     if (g_peerMetaLockInit) {
         EnterCriticalSection(&g_peerMetaLock);
         peerMetaSnap = g_peerMetaByEntityId;
+        idContainerSnap = g_lastIdContainer;
         LeaveCriticalSection(&g_peerMetaLock);
     }
 
+    std::vector<std::string> emittedNormIds;
+    emittedNormIds.reserve(8);
+    auto hasEmittedNormId = [&emittedNormIds](const std::string& normId) -> bool {
+        for (const auto& existing : emittedNormIds) {
+            if (existing == normId) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     std::string peersJson;
-    peersJson.reserve(512);
+    peersJson.reserve(640);
     peersJson.push_back('[');
     bool firstPeer = true;
     if (eps && epCount > 0) {
@@ -2850,19 +3106,15 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
                 entityId = eid;
             }
 
+            std::string normId = NormalizeEntityId(entityId);
+            if (!normId.empty()) {
+                emittedNormIds.push_back(normId);
+            }
+
             std::string peerName;
             std::string peerPlatform;
-            if (!entityId.empty() && !peerMetaSnap.empty()) {
-                auto it = peerMetaSnap.find(entityId);
-                if (it == peerMetaSnap.end()) {
-                    for (auto jt = peerMetaSnap.begin(); jt != peerMetaSnap.end(); ++jt) {
-                        if (jt->first.size() == entityId.size() &&
-                            _stricmp(jt->first.c_str(), entityId.c_str()) == 0) {
-                            it = jt;
-                            break;
-                        }
-                    }
-                }
+            if (!normId.empty() && !peerMetaSnap.empty()) {
+                auto it = peerMetaSnap.find(normId);
                 if (it != peerMetaSnap.end()) {
                     peerName = it->second.name;
                     peerPlatform = it->second.platform;
@@ -2930,6 +3182,41 @@ std::string CollectPartySnapshotJson(PartyHandle handle) {
             peersJson.append(numBuf);
         }
     }
+
+    // Emit any active lobby slot from id_container whose Party endpoint has not appeared in eps yet.
+    if (!idContainerSnap.empty()) {
+        std::string normLocalId = NormalizeEntityId(localEntityId);
+        std::vector<std::string> slotIds = ParseIdContainerEntityIds(idContainerSnap);
+        for (const auto& slotEid : slotIds) {
+            std::string normSlotId = NormalizeEntityId(slotEid);
+            if (normSlotId.empty() || hasEmittedNormId(normSlotId)) {
+                continue;
+            }
+            emittedNormIds.push_back(normSlotId);
+            bool isLocalSlot = (!normLocalId.empty() && normSlotId == normLocalId);
+            std::string peerName;
+            std::string peerPlatform;
+            auto it = peerMetaSnap.find(normSlotId);
+            if (it != peerMetaSnap.end()) {
+                peerName = it->second.name;
+                peerPlatform = it->second.platform;
+            }
+            if (!firstPeer) {
+                peersJson.push_back(',');
+            }
+            firstPeer = false;
+            peersJson.append("{\"local\":");
+            peersJson.append(isLocalSlot ? "true" : "false");
+            peersJson.append(",\"entity_id\":");
+            AppendJsonString(peersJson, slotEid.c_str());
+            peersJson.append(",\"name\":");
+            AppendJsonString(peersJson, peerName.c_str());
+            peersJson.append(",\"platform\":");
+            AppendJsonString(peersJson, peerPlatform.c_str());
+            peersJson.append(",\"unique_id\":0,\"rtt_ms\":-1,\"connection_state\":\"connecting\","
+                             "\"is_relay\":false,\"connection_type\":\"unknown\"}");
+        }
+    }
     peersJson.push_back(']');
 
     const char* topState = (localEp != nullptr) ? "connected" : "connecting";
@@ -2957,66 +3244,68 @@ PartyError WINAPI HookedPartyStartProcessingStateChanges(
     PartyError err = g_origPartyStartProcessing
         ? g_origPartyStartProcessing(handle, stateChangeCount, stateChanges)
         : 0;
-    // Party state-change histogram: shows whether room/quest traffic keeps flowing
-    // (type 18 = PartyStateChangeType_EndpointMessageReceived).
-    if (err == 0 && stateChangeCount && IsReadableRange(stateChangeCount, sizeof(uint32_t)) && g_probeLockInit) {
+    ULONGLONG now = GetTickCount64();
+    bool probeOn = IsProbeActive(now);
+
+    // Party state-change histogram/dump runs ONLY while diagnostic probe is armed.
+    if (probeOn && err == 0 && stateChangeCount && g_probeLockInit) {
         uint32_t n = *stateChangeCount;
         g_partyScCalls.fetch_add(1, std::memory_order_relaxed);
-        g_partyScTotal.fetch_add(n, std::memory_order_relaxed);
-        uint32_t capped = n > 64 ? 64 : n;
-        if (capped > 0 && stateChanges &&
-            IsReadableRange(stateChanges, static_cast<size_t>(capped) * sizeof(void*))) {
-            EnterCriticalSection(&g_probeLock);
-            for (uint32_t i = 0; i < capped; ++i) {
-                const void* sc = stateChanges[i];
-                if (!sc || !IsReadableRange(sc, sizeof(int32_t))) {
-                    continue;
-                }
-                int32_t type = 0;
-                std::memcpy(&type, sc, sizeof(type));
-                if (type >= 0 && type < 32) {
-                    g_partyScHist[type]++;
-                }
-                if (type >= 0 && type <= 54 && IsReadableRange(sc, kPartyMsgBytes)) {
-                    PartyMsgSample sample{};
-                    sample.t = GetTickCount64();
-                    std::memcpy(sample.bytes, sc, kPartyMsgBytes);
-                    bool duplicate = false;
-                    if (g_partyMsgCount > 0) {
-                        const PartyMsgSample& prev =
-                            g_partyMsgs[(g_partyMsgNext + kPartyMsgCap - 1) % kPartyMsgCap];
-                        duplicate = std::memcmp(prev.bytes, sample.bytes, kPartyMsgBytes) == 0;
+        if (n > 0) {
+            g_partyScTotal.fetch_add(n, std::memory_order_relaxed);
+            uint32_t capped = n > 64 ? 64 : n;
+            if (stateChanges &&
+                IsReadableRange(stateChanges, static_cast<size_t>(capped) * sizeof(void*))) {
+                EnterCriticalSection(&g_probeLock);
+                for (uint32_t i = 0; i < capped; ++i) {
+                    const void* sc = stateChanges[i];
+                    if (!sc || !IsReadableRange(sc, sizeof(int32_t))) {
+                        continue;
                     }
-                    if (!duplicate) {
-                        g_partyMsgs[g_partyMsgNext] = sample;
-                        g_partyMsgNext = (g_partyMsgNext + 1) % kPartyMsgCap;
-                        if (g_partyMsgCount < kPartyMsgCap) {
-                            g_partyMsgCount++;
+                    int32_t type = 0;
+                    std::memcpy(&type, sc, sizeof(type));
+                    if (type >= 0 && type < 32) {
+                        g_partyScHist[type]++;
+                    }
+                    if (type >= 0 && type <= 54 && IsReadableRange(sc, kPartyMsgBytes)) {
+                        PartyMsgSample sample{};
+                        sample.t = now;
+                        std::memcpy(sample.bytes, sc, kPartyMsgBytes);
+                        bool duplicate = false;
+                        if (g_partyMsgCount > 0) {
+                            const PartyMsgSample& prev =
+                                g_partyMsgs[(g_partyMsgNext + kPartyMsgCap - 1) % kPartyMsgCap];
+                            duplicate = std::memcmp(prev.bytes, sample.bytes, kPartyMsgBytes) == 0;
+                        }
+                        if (!duplicate) {
+                            g_partyMsgs[g_partyMsgNext] = sample;
+                            g_partyMsgNext = (g_partyMsgNext + 1) % kPartyMsgCap;
+                            if (g_partyMsgCount < kPartyMsgCap) {
+                                g_partyMsgCount++;
+                            }
                         }
                     }
                 }
+                LeaveCriticalSection(&g_probeLock);
             }
-            LeaveCriticalSection(&g_probeLock);
         }
     }
     if (handle) {
         g_partyHandle.store(handle, std::memory_order_release);
-        ULONGLONG now = GetTickCount64();
-        bool shouldSample = false;
-        EnterCriticalSection(&g_partyLock);
-        g_lastPartyCallMs = now;
-        if (g_lastPartySampleMs == 0 || now - g_lastPartySampleMs >= kPartySampleIntervalMs) {
-            g_lastPartySampleMs = now;
-            shouldSample = true;
-        }
-        LeaveCriticalSection(&g_partyLock);
-
-        if (shouldSample) {
-            std::string snapshot = CollectPartySnapshotJson(handle);
-            EnterCriticalSection(&g_partyLock);
-            g_cachedPartyJson.swap(snapshot);
-            SampleLobbyStateLocked();
-            LeaveCriticalSection(&g_partyLock);
+        g_lastPartyCallMs.store(now, std::memory_order_release);
+        if (now < g_partyPollUntilMs.load(std::memory_order_relaxed)) {
+            ULONGLONG lastSample = g_lastPartySampleMs.load(std::memory_order_acquire);
+            if (lastSample == 0 || (now >= lastSample && now - lastSample >= kPartySampleIntervalMs)) {
+                if (g_lastPartySampleMs.compare_exchange_strong(lastSample, now, std::memory_order_acq_rel)) {
+                    std::string snapshot = CollectPartySnapshotJson(handle);
+                    EnterCriticalSection(&g_partyLock);
+                    g_cachedPartyJson.swap(snapshot);
+                    if (probeOn) {
+                        SampleLobbyStateLocked();
+                    }
+                    LeaveCriticalSection(&g_partyLock);
+                }
+            }
         }
     }
     return err;
@@ -3025,12 +3314,13 @@ PartyError WINAPI HookedPartyStartProcessingStateChanges(
 PartyError WINAPI HookedPartyCleanup(PartyHandle handle) {
     if (handle && g_partyHandle.load(std::memory_order_acquire) == handle) {
         g_partyHandle.store(nullptr, std::memory_order_release);
+        g_lastPartyCallMs.store(0, std::memory_order_release);
+        g_lastPartySampleMs.store(0, std::memory_order_release);
         EnterCriticalSection(&g_partyLock);
-        g_lastPartyCallMs = 0;
-        g_lastPartySampleMs = 0;
         g_cachedPartyJson = BuildSimplePartyJson(true, "not_in_room");
         LeaveCriticalSection(&g_partyLock);
-        ClearPeerMetaCache();
+        // Clear current room's id_container only; preserve persistent session-wide g_peerMetaByEntityId.
+        ClearIdContainer();
         if (g_probeLockInit) {
             EnterCriticalSection(&g_probeLock);
             std::memset(g_enumeratedMemberIds, 0, sizeof(g_enumeratedMemberIds));
@@ -3070,8 +3360,7 @@ bool ValidateCallbackObj(uintptr_t& outObj, uintptr_t& outFunc) {
 void SampleUiFlowDiagnosticsMainThread() {
     static ULONGLONG lastSampleMs = 0;
     ULONGLONG now = GetTickCount64();
-    bool active = (g_pinPhase.load(std::memory_order_acquire) != static_cast<int32_t>(PinPhase::Idle));
-    if (!active && lastSampleMs != 0 && now >= lastSampleMs && now - lastSampleMs < 150) {
+    if (lastSampleMs != 0 && now >= lastSampleMs && now - lastSampleMs < 250) {
         return;
     }
     lastSampleMs = now;
@@ -3099,14 +3388,16 @@ void __cdecl HookedRunCallbacks() {
     if (!g_hasLobbyProbe.load(std::memory_order_acquire)) {
         TryInstallLobbyProbe();
     }
-    SampleUiFlowDiagnosticsMainThread();
-    SampleRoomState();
+    ULONGLONG now = GetTickCount64();
+    if (IsProbeActive(now)) {
+        SampleUiFlowDiagnosticsMainThread();
+        SampleRoomState();
+    }
 
     // Stage B: Wait 2 frames after AcceptQuest + SetMatchingParams for ControllerHudQuestReady
     // to enter state 1 or 2, then arm pin and invoke OnConfirmPressed to open real UI flow 0x08362AC1.
     if (g_pinPhase.load(std::memory_order_acquire) == static_cast<int32_t>(PinPhase::WaitHudOpen)) {
         ++g_pinWaitTicks;
-        ULONGLONG now = GetTickCount64();
         int32_t curScene = (g_pSceneState && IsReadableRange(const_cast<const int32_t*>(g_pSceneState), sizeof(int32_t)))
             ? *g_pSceneState
             : -1;
@@ -3138,6 +3429,7 @@ void __cdecl HookedRunCallbacks() {
 
             if (hudState == 1 || hudState == 2) {
                 g_pinSearchHits.store(0, std::memory_order_release);
+                g_lastRetryCappedSearchHits = 0;
                 g_pinGetResHits.store(0, std::memory_order_release);
                 g_pinJoinHits.store(0, std::memory_order_release);
                 g_pinJoinedLobby.store(false, std::memory_order_release);
@@ -3154,6 +3446,7 @@ void __cdecl HookedRunCallbacks() {
                     }
                 }
                 ClearMemberPropsProbe();
+                ClearIdContainer();
                 HoldConfigKey17Zero();
 
                 g_pinArmedAtMs = now;
@@ -3242,39 +3535,42 @@ void __cdecl HookedRunCallbacks() {
         }
     }
 
-    // Stage C: Early HTTP 200 notification & 180s / flow-exit safety disarm while g_pinActive is armed.
+    // Stage C: Early HTTP 200 notification & 180s / flow-exit safety disarm while g_pinActive is armed (throttled 100ms).
     if (g_pinActive.load(std::memory_order_acquire)) {
-        if (!g_pinHttpSignaled.load(std::memory_order_acquire) &&
-            g_pinJoinHits.load(std::memory_order_acquire) > 0 && IsInPlayFabLobby()) {
-            g_pinJoinedLobby.store(true, std::memory_order_release);
-            g_pinHttpSignaled.store(true, std::memory_order_release);
-            g_pinFinalRes.store(0, std::memory_order_release);
-            if (g_pinDoneEvent) {
-                SetEvent(g_pinDoneEvent);
-            }
-        }
-
-        ULONGLONG now = GetTickCount64();
-        bool elapsed3s = (g_pinArmedAtMs != 0 && now >= g_pinArmedAtMs && now - g_pinArmedAtMs > 3000);
-        bool ttlExpired = (g_pinArmedAtMs != 0 && now >= g_pinArmedAtMs && now - g_pinArmedAtMs > kQuestPinSafetyTtlMs);
-        bool fsmActive = IsQuickMatchFsmActive();
-        bool flowOpen = SafeIsQuestReadyFlowOpen();
-        if (ttlExpired || (elapsed3s && !fsmActive && !flowOpen)) {
-            RestoreSavedKey17();
-            g_pinActive.store(false, std::memory_order_release);
-            g_pinPhase.store(static_cast<int32_t>(PinPhase::Idle), std::memory_order_release);
-            if (!IsInPlayFabLobby() && !fsmActive && !flowOpen) {
-                CleanupAbortedQuestMatch();
-            } else {
-                g_hasSavedMatchParams = false;
-            }
-            if (!g_pinHttpSignaled.exchange(true, std::memory_order_acq_rel)) {
-                int32_t curFinalRes = g_pinFinalRes.load(std::memory_order_acquire);
-                if (curFinalRes < 0) {
-                    g_pinFinalRes.store(2, std::memory_order_release);
-                }
+        static ULONGLONG lastStageCPollMs = 0;
+        if (lastStageCPollMs == 0 || now < lastStageCPollMs || now - lastStageCPollMs >= 100) {
+            lastStageCPollMs = now;
+            if (!g_pinHttpSignaled.load(std::memory_order_acquire) &&
+                g_pinJoinHits.load(std::memory_order_acquire) > 0 && IsInPlayFabLobby()) {
+                g_pinJoinedLobby.store(true, std::memory_order_release);
+                g_pinHttpSignaled.store(true, std::memory_order_release);
+                g_pinFinalRes.store(0, std::memory_order_release);
                 if (g_pinDoneEvent) {
                     SetEvent(g_pinDoneEvent);
+                }
+            }
+
+            bool elapsed3s = (g_pinArmedAtMs != 0 && now >= g_pinArmedAtMs && now - g_pinArmedAtMs > 3000);
+            bool ttlExpired = (g_pinArmedAtMs != 0 && now >= g_pinArmedAtMs && now - g_pinArmedAtMs > kQuestPinSafetyTtlMs);
+            bool fsmActive = IsQuickMatchFsmActive();
+            bool flowOpen = SafeIsQuestReadyFlowOpen();
+            if (ttlExpired || (elapsed3s && !fsmActive && !flowOpen)) {
+                RestoreSavedKey17();
+                g_pinActive.store(false, std::memory_order_release);
+                g_pinPhase.store(static_cast<int32_t>(PinPhase::Idle), std::memory_order_release);
+                if (!IsInPlayFabLobby() && !fsmActive && !flowOpen) {
+                    CleanupAbortedQuestMatch();
+                } else {
+                    g_hasSavedMatchParams = false;
+                }
+                if (!g_pinHttpSignaled.exchange(true, std::memory_order_acq_rel)) {
+                    int32_t curFinalRes = g_pinFinalRes.load(std::memory_order_acquire);
+                    if (curFinalRes < 0) {
+                        g_pinFinalRes.store(2, std::memory_order_release);
+                    }
+                    if (g_pinDoneEvent) {
+                        SetEvent(g_pinDoneEvent);
+                    }
                 }
             }
         }
@@ -3989,6 +4285,26 @@ void DispatchQuestMatchJoin(
     outBody = buf;
 }
 
+bool HasQueryParam(const std::string& query, const char* kv) {
+    if (query.empty() || !kv) {
+        return false;
+    }
+    size_t kvLen = std::strlen(kv);
+    size_t pos = 0;
+    while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        size_t segLen = (amp == std::string::npos) ? (query.size() - pos) : (amp - pos);
+        if (segLen == kvLen && query.compare(pos, kvLen, kv) == 0) {
+            return true;
+        }
+        if (amp == std::string::npos) {
+            break;
+        }
+        pos = amp + 1;
+    }
+    return false;
+}
+
 void HandleClient(SOCKET client) {
     DWORD tv = 1500;
     setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
@@ -4038,14 +4354,19 @@ void HandleClient(SOCKET client) {
 
     if (reqTarget == "/health" || reqTarget.rfind("/health?", 0) == 0) {
         bool isLite = false;
+        bool probeOn = false;
+        bool probeOff = false;
         size_t qPos = reqTarget.find('?');
         if (qPos != std::string::npos) {
             std::string query = reqTarget.substr(qPos + 1);
-            if (query == "lite=1" || query.rfind("lite=1&", 0) == 0 ||
-                query.find("&lite=1&") != std::string::npos ||
-                (query.size() >= 7 && query.compare(query.size() - 7, 7, "&lite=1") == 0)) {
-                isLite = true;
-            }
+            isLite = HasQueryParam(query, "lite=1");
+            probeOn = HasQueryParam(query, "probe=1");
+            probeOff = HasQueryParam(query, "probe=0");
+        }
+        if (probeOff) {
+            g_probeActiveUntilMs.store(0, std::memory_order_release);
+        } else if (!isLite || probeOn) {
+            g_probeActiveUntilMs.store(GetTickCount64() + 15000, std::memory_order_release);
         }
         if (!g_hasHook.load(std::memory_order_acquire)) {
             TryInstallIATHook();
@@ -4345,14 +4666,37 @@ void HandleClient(SOCKET client) {
             SendHTTP(client, 200, "OK", BuildSimplePartyJson(false, "plugin_unready"));
             return;
         }
+        ULONGLONG now = GetTickCount64();
+        g_partyPollUntilMs.store(now + 3500, std::memory_order_release);
+
+        ULONGLONG lastCall = g_lastPartyCallMs.load(std::memory_order_acquire);
+        ULONGLONG lastSample = g_lastPartySampleMs.load(std::memory_order_acquire);
         std::string snapshot;
-        ULONGLONG lastCall = 0;
         EnterCriticalSection(&g_partyLock);
         snapshot = g_cachedPartyJson;
-        lastCall = g_lastPartyCallMs;
         LeaveCriticalSection(&g_partyLock);
 
-        ULONGLONG now = GetTickCount64();
+        bool needImmediateSample = snapshot.empty() || lastSample == 0 ||
+                                   (now >= lastSample && now - lastSample > 1500);
+        if (needImmediateSample) {
+            g_lastPartySampleMs.store(0, std::memory_order_release);
+            // If Party pump is active right now, wait briefly (~45ms max) for the next frame's
+            // fresh snapshot so opening the overlay after idle doesn't flicker "not_in_room".
+            if (lastCall != 0 && (now < lastCall || now - lastCall <= kPartyStaleTimeoutMs)) {
+                for (int waitIter = 0; waitIter < 3; ++waitIter) {
+                    Sleep(15);
+                    if (g_lastPartySampleMs.load(std::memory_order_acquire) != 0) {
+                        EnterCriticalSection(&g_partyLock);
+                        snapshot = g_cachedPartyJson;
+                        LeaveCriticalSection(&g_partyLock);
+                        lastCall = g_lastPartyCallMs.load(std::memory_order_acquire);
+                        now = GetTickCount64();
+                        break;
+                    }
+                }
+            }
+        }
+
         if (lastCall == 0 || (now >= lastCall && now - lastCall > kPartyStaleTimeoutMs) || snapshot.empty()) {
             SendHTTP(client, 200, "OK", BuildSimplePartyJson(true, "not_in_room"));
             return;
@@ -4592,6 +4936,7 @@ bool GbfrJoinSession(const char* sessionId) {
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        InitExeImageBounds();
         InitializeCriticalSection(&g_lock);
         g_lockInit = true;
         InitializeCriticalSection(&g_partyLock);
