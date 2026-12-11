@@ -423,7 +423,7 @@ func TestFontSizeScalingAndSettingsModal(t *testing.T) {
 		"悬浮窗置顶显示，拖动顶部栏可移动，拖拽左右/底部边缘或右下角可调整大小，高度默认自动贴合（手动调整高度后可点“自适应”或双击底边恢复）",
 		"版本与更新",
 		"当前版本",
-		"v1.0.0",
+		DefaultAppVersion,
 		"检测更新",
 	} {
 		if !tester.HasText(expected) {

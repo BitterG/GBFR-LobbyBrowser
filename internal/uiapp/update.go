@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	DefaultAppVersion  = "v1.0.0"
+	DefaultAppVersion  = "v1.1.0"
 	DefaultGitHubOwner = "BitterG"
 	DefaultGitHubRepo  = "GBFR-LobbyBrowser"
 	DefaultReleasesURL = "https://github.com/BitterG/GBFR-LobbyBrowser/releases"
