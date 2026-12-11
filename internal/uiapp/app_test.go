@@ -3203,3 +3203,157 @@ func TestAutoFillSupportBadgeAndFilter(t *testing.T) {
 		t.Fatalf("expected state=7 departed quest match with 锁定/进行中 badge when onlyUnlocked=false, texts=%v", tester.Texts())
 	}
 }
+
+func TestStartupUpdateCheckPopupNonBlocking(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		nextInfo  *ReleaseInfo
+		nextErr   error
+		openedURL string
+		copied    string
+		mainQueue = make(chan func(), 8)
+	)
+	bridge := &mockBridge{
+		ready:        true,
+		joined:       make(chan string, 4),
+		joinedTarget: make(chan JoinTarget, 4),
+		joinTimeout:  make(chan time.Duration, 4),
+	}
+	app := NewAppState(AppOptions{
+		Version:      "v1.0.0",
+		Bridge:       bridge,
+		CopyFn:       func(s string) { copied = s },
+		OpenURL:      func(u string) error { openedURL = u; return nil },
+		SaveSettings: func(config.Settings) error { return nil },
+		RunOnMain: func(fn func()) {
+			mainQueue <- fn
+		},
+		CheckUpdate: func(_ context.Context) (*ReleaseInfo, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return nextInfo, nextErr
+		},
+	})
+	defer app.Shutdown()
+
+	app.SetBridgeReady(true)
+	app.SetLobbies(sampleLobbies(), 2)
+	tester := ui.NewTester(app.View, 1260, 760)
+
+	waitMain := func(label string) {
+		t.Helper()
+		select {
+		case fn := <-mainQueue:
+			fn()
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: timed out waiting for startup update callback", label)
+		}
+		tester.Frame()
+	}
+
+	// 1. Network error on startup stays completely silent (no popup, no error text).
+	mu.Lock()
+	nextInfo = nil
+	nextErr = errors.New("offline")
+	mu.Unlock()
+	app.CheckForUpdatesOnStartup()
+	waitMain("startup_error")
+	if app.updatePromptOpen || app.updateErr != "" || tester.HasText("发现新版本") || tester.HasText("检测失败") {
+		t.Fatalf("expected silent startup error, prompt=%v err=%q texts=%v", app.updatePromptOpen, app.updateErr, tester.Texts())
+	}
+
+	// 2. Up-to-date release shows no popup.
+	mu.Lock()
+	nextInfo = &ReleaseInfo{TagName: "v1.0.0", HTMLURL: DefaultReleasesURL}
+	nextErr = nil
+	mu.Unlock()
+	app.CheckForUpdatesOnStartup()
+	waitMain("startup_uptodate")
+	if app.updatePromptOpen || tester.HasText("发现新版本") {
+		t.Fatalf("did not expect popup when already up-to-date")
+	}
+
+	// 3. Newer release opens compact non-modal popup while leaving normal UI actions fully usable.
+	mu.Lock()
+	nextInfo = &ReleaseInfo{
+		TagName: "v1.1.0",
+		Name:    "支持自动支援筛选",
+		HTMLURL: "https://github.com/BitterG/GBFR-LobbyBrowser/releases/tag/v1.1.0",
+	}
+	nextErr = nil
+	mu.Unlock()
+	app.CheckForUpdatesOnStartup()
+	waitMain("startup_newer_v110")
+
+	for _, want := range []string{"发现新版本", "v1.1.0", "支持自动支援筛选", "稍后", "立即更新"} {
+		if !tester.HasText(want) {
+			t.Fatalf("expected startup update popup text %q, texts=%v", want, tester.Texts())
+		}
+	}
+
+	// Normal table interactions (复制 & 加入) must work without closing the popup first.
+	if err := tester.Click("复制"); err != nil {
+		t.Fatalf("click 复制 while update popup open failed: %v", err)
+	}
+	if copied != "AAAABBBBCCCCDDDD" {
+		t.Fatalf("copied = %q, want AAAABBBBCCCCDDDD", copied)
+	}
+	if err := tester.Click("加入"); err != nil {
+		t.Fatalf("click 加入 while update popup open failed: %v", err)
+	}
+	select {
+	case target := <-bridge.joinedTarget:
+		if target.SessionID != "AAAABBBBCCCCDDDD" {
+			t.Fatalf("joined unexpected session %+v", target)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("timed out waiting for bridge.JoinLobby while update popup open")
+	}
+	// Drain join callback posted by joinLobby goroutine so mainQueue stays clean.
+	waitMain("join_result")
+
+	// Opening Settings temporarily hides corner popup; closing Settings restores it.
+	if err := tester.Click("设置"); err != nil {
+		t.Fatalf("click 设置 failed: %v", err)
+	}
+	tester.Frame()
+	if tester.HasText("立即更新") {
+		t.Fatalf("expected corner popup hidden while Settings modal is open")
+	}
+	if err := tester.Click("关闭"); err != nil {
+		t.Fatalf("click 关闭 failed: %v", err)
+	}
+	tester.Frame()
+	if !tester.HasText("立即更新") {
+		t.Fatalf("expected corner popup restored after closing Settings modal")
+	}
+
+	// 4. Clicking "稍后" dismisses popup without opening browser.
+	if err := tester.Click("稍后"); err != nil {
+		t.Fatalf("click 稍后 failed: %v", err)
+	}
+	tester.Frame()
+	if app.updatePromptOpen || tester.HasText("发现新版本") || openedURL != "" {
+		t.Fatalf("expected 稍后 to dismiss popup without opening URL, prompt=%v url=%q", app.updatePromptOpen, openedURL)
+	}
+
+	// 5. Clicking "立即更新" opens release URL and dismisses popup.
+	mu.Lock()
+	nextInfo = &ReleaseInfo{
+		TagName: "v1.2.0",
+		HTMLURL: "https://github.com/BitterG/GBFR-LobbyBrowser/releases/tag/v1.2.0",
+	}
+	mu.Unlock()
+	app.CheckForUpdatesOnStartup()
+	waitMain("startup_newer_v120")
+	if err := tester.Click("立即更新"); err != nil {
+		t.Fatalf("click 立即更新 failed: %v", err)
+	}
+	tester.Frame()
+	if openedURL != "https://github.com/BitterG/GBFR-LobbyBrowser/releases/tag/v1.2.0" {
+		t.Fatalf("openedURL = %q, want v1.2.0 URL", openedURL)
+	}
+	if app.updatePromptOpen || tester.HasText("发现新版本") {
+		t.Fatalf("expected 立即更新 to dismiss popup")
+	}
+}

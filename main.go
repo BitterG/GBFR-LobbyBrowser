@@ -149,8 +149,9 @@ func main() {
 			appState.Shutdown()
 		})
 
-		// Check bridge right away and resolve live Title ID before initial lobby fetch.
+		// Check bridge right away, silently check for newer releases, and resolve live Title ID before initial lobby fetch.
 		appState.CheckBridge()
+		appState.CheckForUpdatesOnStartup()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			liveID := playfab.FetchProductionTitleID(ctx)

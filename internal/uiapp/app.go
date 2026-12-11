@@ -182,15 +182,18 @@ type AppState struct {
 
 	settingsOpen bool
 
-	appVersion       string
-	checkUpdate      UpdateChecker
-	bgUpdateChecking atomic.Bool
-	updateChecking   bool
-	updateHasNew     bool
-	updateLatestTag  string
-	updateURL        string
-	updateStatus     string
-	updateErr        string
+	appVersion          string
+	checkUpdate         UpdateChecker
+	bgUpdateChecking    atomic.Bool
+	updateManualPending atomic.Bool
+	updateChecking      bool
+	updateHasNew        bool
+	updateLatestTag     string
+	updateReleaseName   string
+	updateURL           string
+	updateStatus        string
+	updateErr           string
+	updatePromptOpen    bool
 
 	verifiedPasswords map[string][32]byte // LobbyID -> PasswordToken
 
@@ -1411,6 +1414,7 @@ func (a *AppState) View(c *ui.Context) {
 		a.renderFooter(c)
 	})
 
+	a.renderUpdatePrompt(c)
 	a.renderSettingsModal(c)
 	a.renderPasswordModal(c)
 }

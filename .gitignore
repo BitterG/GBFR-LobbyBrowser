@@ -1,6 +1,7 @@
 # Compiled binaries & build outputs
 *.exe
 *.exe~
+*.zip
 *.dll
 !plugin/xinput9_1_0.dll
 *.so

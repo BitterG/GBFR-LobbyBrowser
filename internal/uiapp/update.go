@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 const (
@@ -309,14 +311,34 @@ func checkGitHubWebLatestRedirect(ctx context.Context, webLatestURL, releasesURL
 
 // CheckForUpdates asynchronously queries GitHub Releases and updates Settings UI feedback.
 func (a *AppState) CheckForUpdates() {
+	a.startUpdateCheck(true)
+}
+
+// CheckForUpdatesOnStartup silently checks GitHub Releases in the background on startup
+// and opens a non-blocking floating reminder card only when a newer version is available.
+func (a *AppState) CheckForUpdatesOnStartup() {
+	a.startUpdateCheck(false)
+}
+
+func (a *AppState) startUpdateCheck(manual bool) {
 	if a.checkUpdate == nil || a.closed.Load() {
 		return
 	}
+	if manual {
+		a.updateManualPending.Store(true)
+	}
 	if !a.bgUpdateChecking.CompareAndSwap(false, true) {
+		if manual {
+			a.updateChecking = true
+			a.updateErr = ""
+			a.invalidate()
+		}
 		return
 	}
 	a.updateChecking = true
-	a.updateErr = ""
+	if manual {
+		a.updateErr = ""
+	}
 	a.invalidate()
 
 	checker := a.checkUpdate
@@ -326,23 +348,29 @@ func (a *AppState) CheckForUpdates() {
 		cancel()
 
 		a.runOnMain(func() {
+			isManual := a.updateManualPending.Swap(false)
 			a.bgUpdateChecking.Store(false)
 			a.updateChecking = false
 			if a.closed.Load() {
 				return
 			}
 			if err != nil {
-				a.updateHasNew = false
-				a.updateLatestTag = ""
-				a.updateStatus = ""
-				a.updateErr = fmt.Sprintf("检测失败：%v", err)
-				a.updateURL = DefaultReleasesURL
+				if isManual {
+					a.updateHasNew = false
+					a.updateLatestTag = ""
+					a.updateReleaseName = ""
+					a.updateStatus = ""
+					a.updateErr = fmt.Sprintf("检测失败：%v", err)
+					a.updateURL = DefaultReleasesURL
+				}
 				a.invalidate()
 				return
 			}
 			if info == nil || info.NoReleases || strings.TrimSpace(info.TagName) == "" {
 				a.updateHasNew = false
 				a.updateLatestTag = ""
+				a.updateReleaseName = ""
+				a.updatePromptOpen = false
 				a.updateErr = ""
 				a.updateURL = DefaultReleasesURL
 				if info != nil && strings.TrimSpace(info.HTMLURL) != "" {
@@ -358,23 +386,97 @@ func (a *AppState) CheckForUpdates() {
 			if targetURL == "" {
 				targetURL = DefaultReleasesURL
 			}
+			relName := strings.TrimSpace(info.Name)
+			if relName == info.TagName || NormalizeVersionDisplay(relName) == latestDisp {
+				relName = ""
+			}
 			a.updateLatestTag = latestDisp
+			a.updateReleaseName = relName
 			a.updateURL = targetURL
 			a.updateErr = ""
 
 			if CompareVersions(info.TagName, a.appVersion) > 0 {
 				a.updateHasNew = true
 				msg := fmt.Sprintf("发现新版本 %s（当前 %s）", latestDisp, a.appVersion)
-				relName := strings.TrimSpace(info.Name)
-				if relName != "" && relName != info.TagName && NormalizeVersionDisplay(relName) != latestDisp {
+				if relName != "" {
 					msg += " · " + relName
 				}
 				a.updateStatus = msg
+				if !isManual {
+					a.updatePromptOpen = true
+				}
 			} else {
 				a.updateHasNew = false
+				a.updatePromptOpen = false
 				a.updateStatus = fmt.Sprintf("当前已是最新版本（%s）", a.appVersion)
 			}
 			a.invalidate()
 		})
 	}()
+}
+
+// renderUpdatePrompt shows a compact non-modal corner popup when a newer version is found on startup.
+// It uses ui.Overlay without ui.Modal so normal clicks, scrolling, and shortcuts remain unblocked.
+func (a *AppState) renderUpdatePrompt(c *ui.Context) {
+	if !a.updatePromptOpen || !a.updateHasNew || a.settingsOpen || a.pwModalOpen {
+		return
+	}
+	winW, winH := c.Size()
+	compact := isCompactChrome(winW, winH)
+	scale := a.fontScale()
+
+	cardW := float32(304) * scale
+	if compact {
+		cardW = 268 * scale
+	}
+	if winW > 48 && cardW > winW-24 {
+		cardW = winW - 24
+	}
+	rightOff := float32(18)
+	bottomOff := float32(56) * scale
+	if compact {
+		rightOff = 12
+		bottomOff = 44 * scale
+	}
+	if winH > 0 && bottomOff > winH*0.35 {
+		bottomOff = 12
+	}
+
+	ui.Overlay(c, func() {
+		ui.Column(c.Key("startup-update-popup")).
+			Absolute().
+			Right(rightOff).
+			Bottom(bottomOff).
+			Width(cardW).
+			Background(ColCardBg).
+			Border(1, ColGold).
+			Radius(8).
+			Padding(10, 12).
+			Gap(8).
+			Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, 0.48)).
+			Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(6).MinWidth(0).Children(func() {
+					ui.Text(c, "发现新版本").FontSize(a.fontSize(0)).Bold().TextColor(ColGoldSoft).SingleLine()
+					pillScaled(c, a.updateLatestTag, ColOpenBg, ColOpenText, a.fontSize(-2))
+					ui.Spacer(c)
+					ui.Textf(c, "当前 %s", a.appVersion).FontSize(a.fontSize(-2)).TextColor(ColSilver).SingleLine()
+				})
+				desc := "GitHub Releases 已发布新版本，可随时前往下载更新。"
+				if a.updateReleaseName != "" {
+					desc = a.updateReleaseName
+				}
+				ui.Text(c, desc).FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine().Ellipsis("…").MinWidth(0)
+				ui.Row(c).Justify(ui.End).AlignItems(ui.Center).Gap(8).Children(func() {
+					if ui.Button(c.Key("upd-later"), "稍后").Padding(4, 10).Clicked() {
+						a.updatePromptOpen = false
+					}
+					if ui.PrimaryButton(c.Key("upd-now"), "立即更新").Padding(4, 10).Clicked() {
+						a.updatePromptOpen = false
+						if a.openURL != nil {
+							_ = a.openURL(a.updateURL)
+						}
+					}
+				})
+			})
+	})
 }

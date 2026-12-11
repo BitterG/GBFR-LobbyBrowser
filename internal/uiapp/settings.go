@@ -185,8 +185,11 @@ func (a *AppState) renderSettingsModal(c *ui.Context) {
 										a.CheckForUpdates()
 									}
 									if a.updateHasNew {
-										if ui.PrimaryButton(c, "前往下载").Clicked() && a.openURL != nil {
-											_ = a.openURL(a.updateURL)
+										if ui.PrimaryButton(c, "前往下载").Clicked() {
+											a.updatePromptOpen = false
+											if a.openURL != nil {
+												_ = a.openURL(a.updateURL)
+											}
 										}
 									} else if a.updateErr != "" {
 										if ui.Button(c, "打开 Releases").Clicked() && a.openURL != nil {
