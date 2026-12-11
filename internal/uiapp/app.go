@@ -147,6 +147,12 @@ var serverSortOptions = []string{
 	"战力最低",
 }
 
+var supportFilterOptions = []string{
+	"不限支援",
+	"不含支援",
+	"仅含支援",
+}
+
 type batchBounds struct {
 	minPlayers int
 	maxPlayers int
@@ -246,6 +252,7 @@ type AppState struct {
 	difficultyFilter string
 	regionFilter     string
 	serverSortLabel  string
+	supportFilter    string
 	onlyUnlocked    bool
 	onlyNoPassword  bool
 	hideFull        bool
@@ -323,6 +330,7 @@ func NewAppState(opts AppOptions) *AppState {
 		difficultyFilter: "全部难度",
 		regionFilter:     "全部地区",
 		serverSortLabel:  "最新房间",
+		supportFilter:    "不限支援",
 		onlyUnlocked:    true,
 		onlyNoPassword:  true,
 		hideFull:        true,
@@ -524,12 +532,24 @@ func (a *AppState) serverSortMode() playfab.ServerSort {
 	}
 }
 
+func (a *AppState) supportFilterMode() int {
+	switch a.supportFilter {
+	case "不含支援":
+		return playfab.SupportFilterExclude
+	case "仅含支援":
+		return playfab.SupportFilterOnly
+	default:
+		return playfab.SupportFilterAny
+	}
+}
+
 func (a *AppState) baseQueryOptions() playfab.QueryOptions {
 	opts := playfab.QueryOptions{
 		RoomMode:         a.roomMode,
 		OnlyUnlocked:     a.onlyUnlocked,
 		OnlyNoPassword:   a.onlyNoPassword,
 		HideFull:         a.hideFull,
+		SupportFilter:    a.supportFilterMode(),
 		RegionFilter:     a.regionFilter,
 		DifficultyFilter: a.difficultyFilter,
 		SortMode:         a.serverSortMode(),
@@ -613,7 +633,7 @@ func (a *AppState) nextBatchCandidates(base playfab.QueryOptions) []playfab.Quer
 
 	// 3. Minority room-type split when querying all rooms without quest/difficulty/purpose/style filter
 	_, _, _, hasDiffFilter := gamedata.DifficultyRankFromFilter(base.DifficultyFilter)
-	if base.RoomMode == 0 && !hasDiffFilter && base.QuestID == 0 && base.QuestIDMin == 0 && base.QuestIDMax == 0 && base.Purpose == 0 && base.PlayStyle == 0 {
+	if base.RoomMode == 0 && !hasDiffFilter && base.QuestID == 0 && base.QuestIDMin == 0 && base.QuestIDMax == 0 && base.Purpose == 0 && base.PlayStyle == 0 && base.SupportFilter != playfab.SupportFilterOnly {
 		questCnt, freeCnt := 0, 0
 		for _, lb := range a.allLobbies {
 			if lb.IsQuestMatch {
@@ -1124,6 +1144,16 @@ func (a *AppState) ApplyFilters() {
 		if a.hideFull && lb.MaxPlayers > 0 && lb.CurrentPlayers >= lb.MaxPlayers {
 			continue
 		}
+		switch a.supportFilterMode() {
+		case playfab.SupportFilterExclude:
+			if lb.IsQuestMatch && lb.AutoFillSupport {
+				continue
+			}
+		case playfab.SupportFilterOnly:
+			if !lb.IsQuestMatch || !lb.AutoFillSupport {
+				continue
+			}
+		}
 		if !a.platformAllowed(lb.LeaderPlatform) {
 			continue
 		}
@@ -1257,6 +1287,9 @@ func matchesQuery(lb playfab.Lobby, q string) bool {
 	if !isDiff {
 		fields = append(fields, lb.DifficultyLabel)
 	}
+	if lb.IsQuestMatch && lb.AutoFillSupport {
+		fields = append(fields, "支援角色自动加入")
+	}
 	for _, f := range fields {
 		if f != "" && strings.Contains(strings.ToLower(f), q) {
 			return true
@@ -1310,9 +1343,12 @@ func (a *AppState) sortLobbies(list []playfab.Lobby) {
 
 func statusRank(lb playfab.Lobby) int {
 	if lb.IsLocked || lb.InProgress {
-		return 2
+		return 3
 	}
 	if lb.HasPassword {
+		return 2
+	}
+	if lb.IsQuestMatch && lb.AutoFillSupport {
 		return 1
 	}
 	return 0
@@ -1389,6 +1425,7 @@ func (a *AppState) hasCustomFilters() bool {
 		(a.difficultyFilter != "" && a.difficultyFilter != "全部难度") ||
 		(a.regionFilter != "" && a.regionFilter != "全部地区") ||
 		(a.serverSortLabel != "" && a.serverSortLabel != "最新房间") ||
+		(a.supportFilter != "" && a.supportFilter != "不限支援") ||
 		!a.onlyUnlocked || !a.onlyNoPassword || !a.hideFull
 }
 
@@ -1560,10 +1597,10 @@ func (a *AppState) renderFilters(c *ui.Context) {
 	winW, winH := c.Size()
 	compact := isCompactChrome(winW, winH)
 	padY, padX, gap := float32(8), float32(18), float32(14)
-	selectW, sortW := float32(116), float32(104)
+	selectW, sortW, supportW := float32(116), float32(104), float32(96)
 	if compact {
 		padY, padX, gap = 5, 12, 8
-		selectW, sortW = 100, 94
+		selectW, sortW, supportW = 100, 94, 86
 	}
 	ui.Row(c).Background(ColPanelBg).Padding(padY, padX).Gap(gap).Wrap().AlignItems(ui.Center).Children(func() {
 		if ui.Segmented(c, &a.roomMode, "全部房间", "任务匹配", "自由大厅").Label("房间类型").Changed() {
@@ -1609,6 +1646,13 @@ func (a *AppState) renderFilters(c *ui.Context) {
 			if ui.Select(c, &a.serverSortLabel, serverSortOptions).Label("服务端排序").Width(sortW * a.fontScale()).Changed() {
 				a.sortOrder = ui.SortOrder{}
 				a.lastAppliedSort = ui.SortOrder{}
+				a.onServerFilterChanged()
+			}
+		})
+
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "支援:").FontSize(a.fontSize(-1)).TextColor(ColSilver)
+			if ui.Select(c, &a.supportFilter, supportFilterOptions).Label("支援筛选").Width(supportW * a.fontScale()).Changed() {
 				a.onServerFilterChanged()
 			}
 		})
@@ -1849,6 +1893,8 @@ func (a *AppState) renderTable(c *ui.Context) {
 						pillScaled(c, "已验", ColOpenBg, ColOpenText, a.fontSize(-3))
 					case lb.HasPassword:
 						pillScaled(c, "密码", ColPassBg, ColPassText, a.fontSize(-3))
+					case lb.IsQuestMatch && lb.AutoFillSupport:
+						pillScaled(c, "支援", ColSupportBg, ColSupportText, a.fontSize(-3))
 					default:
 						pillScaled(c, "可进", ColOpenBg, ColOpenText, a.fontSize(-3))
 					}
@@ -1864,6 +1910,8 @@ func (a *AppState) renderTable(c *ui.Context) {
 				pillScaled(c, "已验密码", ColOpenBg, ColOpenText, a.fontSize(-2))
 			case lb.HasPassword:
 				pillScaled(c, "需密码", ColPassBg, ColPassText, a.fontSize(-2))
+			case lb.IsQuestMatch && lb.AutoFillSupport:
+				pillScaled(c, "可进·支援", ColSupportBg, ColSupportText, a.fontSize(-2))
 			default:
 				pillScaled(c, "可加入", ColOpenBg, ColOpenText, a.fontSize(-2))
 			}
@@ -1941,9 +1989,13 @@ func (a *AppState) renderFooter(c *ui.Context) {
 					ui.Textf(c, "· 会话ID: %s", sidDisplay).FontSize(a.fontSize(-1)).TextColor(ColIvory).SingleLine().Ellipsis("…").MinWidth(0)
 				})
 				if !shortWin {
-					ui.Textf(c, "房主: %s (%s) · 地区: %s · 人数: %d/%d · 等级/战力: Lv.%d / %d",
+					supportSuffix := ""
+					if lb.IsQuestMatch && lb.AutoFillSupport {
+						supportSuffix = " · 支援角色自动加入"
+					}
+					ui.Textf(c, "房主: %s (%s) · 地区: %s · 人数: %d/%d · 等级/战力: Lv.%d / %d%s",
 						lb.LeaderName, lb.PlatformLabel, lb.RegionLabel,
-						lb.CurrentPlayers, lb.MaxPlayers, lb.Level, lb.Power).
+						lb.CurrentPlayers, lb.MaxPlayers, lb.Level, lb.Power, supportSuffix).
 						FontSize(a.fontSize(-1)).TextColor(ColSilver).SingleLine().Ellipsis("…").MinWidth(0)
 				}
 			})

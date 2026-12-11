@@ -163,7 +163,7 @@ Go 客户端 gbfr-lobby-browser.exe
 | `number_key13` | `100` / `110` | 难度/阶级 |
 | `number_key15` | `37000` / `45000` | 战力或等级门槛 |
 | `number_key19` | `0` / `3` | 区域（与 `region` 属性一致） |
-| `number_key22` | `0` / `1` | 是否已开打（房主置 `1`） |
+| `number_key22` | `0` / `1` | `fill_support_character`（支援角色自动加入：`1` = 开启，`0` = 关闭；自由大厅亦会写入房主保存的该项偏好，并非“是否已开打”） |
 
 `member_platform` 实测值：`Steam`、`PlayStation4`、`PlayStation5`、`Switch2`（Go 延迟悬浮窗已将 `PlayStation4`/`PlayStation5` 规范化显示为 `PS4`/`PS5`）。
 

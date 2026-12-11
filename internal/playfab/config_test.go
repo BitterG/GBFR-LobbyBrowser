@@ -158,6 +158,87 @@ func TestParseRawLobby(t *testing.T) {
 			t.Fatalf("got free lobby (quest=%v, diff=%q), want (false, CHAOS++)", freeRank.IsQuestMatch, freeRank.DifficultyLabel)
 		}
 	})
+
+	t.Run("free_lobby_with_number_key22_is_open", func(t *testing.T) {
+		got := ParseRawLobby(rawLobby{
+			LobbyID:        "f9ef2db6-1d04-467f-9677-4b04542d0daf.r-20260323",
+			MaxPlayers:     4,
+			CurrentPlayers: 1,
+			MembershipLock: "Unlocked",
+			SearchData: map[string]string{
+				"number_key2":  "11",
+				"number_key9":  "0",
+				"number_key10": "0",
+				"number_key22": "1",
+				"string_key2":  "CCXVRX3NVCAPJ3Y8",
+				"string_key3":  "5555555555",
+			},
+		})
+		if got.IsLocked || got.InProgress || got.IsQuestMatch || !got.AutoFillSupport {
+			t.Fatalf("expected open free lobby with AutoFillSupport=true, got locked=%v inProg=%v quest=%v support=%v",
+				got.IsLocked, got.InProgress, got.IsQuestMatch, got.AutoFillSupport)
+		}
+	})
+
+	t.Run("free_lobby_with_leftover_number_key10_is_open", func(t *testing.T) {
+		got := ParseRawLobby(rawLobby{
+			LobbyID:        "free-leftover-nk10",
+			MaxPlayers:     4,
+			CurrentPlayers: 2,
+			MembershipLock: "Unlocked",
+			SearchData: map[string]string{
+				"number_key9":  "0",
+				"number_key10": "7",
+				"number_key22": "1",
+				"string_key3":  "5555555555",
+			},
+		})
+		if got.IsLocked || got.InProgress || got.IsQuestMatch {
+			t.Fatalf("expected unlocked free lobby with leftover number_key10=7 to remain open, got locked=%v inProg=%v quest=%v",
+				got.IsLocked, got.InProgress, got.IsQuestMatch)
+		}
+	})
+
+	t.Run("quest_match_recruiting_with_auto_fill_support_is_open", func(t *testing.T) {
+		got := ParseRawLobby(rawLobby{
+			LobbyID:        "quest-support-open",
+			MaxPlayers:     4,
+			CurrentPlayers: 2,
+			MembershipLock: "Unlocked",
+			SearchData: map[string]string{
+				"number_key9":  "1",
+				"number_key10": "2",
+				"number_key12": "4223767",
+				"number_key22": "1",
+				"string_key3":  "5555555555",
+			},
+		})
+		if got.IsLocked || got.InProgress || !got.IsQuestMatch || !got.AutoFillSupport || got.MatchState != 2 {
+			t.Fatalf("expected open quest match with AutoFillSupport=true and MatchState=2, got locked=%v inProg=%v quest=%v support=%v state=%d",
+				got.IsLocked, got.InProgress, got.IsQuestMatch, got.AutoFillSupport, got.MatchState)
+		}
+	})
+
+	t.Run("quest_match_non_recruiting_match_state_is_in_progress", func(t *testing.T) {
+		for _, state := range []string{"3", "7"} {
+			got := ParseRawLobby(rawLobby{
+				LobbyID:        "quest-state-" + state,
+				MaxPlayers:     4,
+				CurrentPlayers: 1,
+				MembershipLock: "Unlocked",
+				SearchData: map[string]string{
+					"number_key9":  "1",
+					"number_key10": state,
+					"number_key12": "4240150",
+					"number_key22": "0",
+					"string_key3":  "5555555555",
+				},
+			})
+			if got.IsLocked || !got.InProgress {
+				t.Fatalf("state=%s: expected IsLocked=false, InProgress=true, got locked=%v inProg=%v", state, got.IsLocked, got.InProgress)
+			}
+		}
+	})
 }
 
 type fakeTicketProvider struct{}
@@ -171,7 +252,7 @@ func TestBuildFilter(t *testing.T) {
 		OnlyNoPassword: true,
 		HideFull:       true,
 	})
-	want := "lobby/membershipLock eq 'Unlocked' and number_key22 eq 0 and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555'"
+	want := "lobby/membershipLock eq 'Unlocked' and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555'"
 	if got != want {
 		t.Fatalf("BuildFilter(mode=0) = %q, want %q", got, want)
 	}
@@ -184,9 +265,37 @@ func TestBuildFilter(t *testing.T) {
 		RegionFilter:   "亚洲",
 		QuestID:        4223776,
 	})
-	wantQuest := "lobby/membershipLock eq 'Unlocked' and number_key22 eq 0 and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555' and number_key9 eq 1 and number_key19 eq 3 and number_key12 eq 4223776"
+	wantQuest := "lobby/membershipLock eq 'Unlocked' and number_key10 le 2 and lobby/memberCountRemaining gt 0 and string_key3 eq '5555555555' and number_key9 eq 1 and number_key19 eq 3 and number_key12 eq 4223776"
 	if gotQuest != wantQuest {
 		t.Fatalf("BuildFilter(mode=1) = %q, want %q", gotQuest, wantQuest)
+	}
+
+	gotSupportExcludeQuest := BuildFilter(QueryOptions{
+		RoomMode:      1,
+		OnlyUnlocked:  true,
+		SupportFilter: SupportFilterExclude,
+	})
+	if want := "lobby/membershipLock eq 'Unlocked' and number_key10 le 2 and number_key9 eq 1 and number_key22 eq 0"; gotSupportExcludeQuest != want {
+		t.Fatalf("BuildFilter(mode=1, SupportFilterExclude) = %q, want %q", gotSupportExcludeQuest, want)
+	}
+
+	gotSupportExcludeAll := BuildFilter(QueryOptions{
+		RoomMode:      0,
+		OnlyUnlocked:  true,
+		SupportFilter: SupportFilterExclude,
+	})
+	if want := "lobby/membershipLock eq 'Unlocked'"; gotSupportExcludeAll != want {
+		t.Fatalf("BuildFilter(mode=0, SupportFilterExclude) = %q, want %q", gotSupportExcludeAll, want)
+	}
+
+	gotSupportOnlyAll := BuildFilter(QueryOptions{
+		RoomMode:      0,
+		OnlyUnlocked:  true,
+		SupportFilter: SupportFilterOnly,
+		RegionFilter:  "亚洲",
+	})
+	if want := "lobby/membershipLock eq 'Unlocked' and number_key10 le 2 and number_key9 eq 1 and number_key22 eq 1 and number_key19 eq 3"; gotSupportOnlyAll != want {
+		t.Fatalf("BuildFilter(mode=0, SupportFilterOnly) = %q, want %q", gotSupportOnlyAll, want)
 	}
 
 	gotFree := BuildFilter(QueryOptions{

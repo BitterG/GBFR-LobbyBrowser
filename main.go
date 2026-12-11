@@ -279,6 +279,8 @@ func runProbe(steamClient *steam.Client) error {
 			lock = "锁定"
 		} else if lb.HasPassword {
 			lock = "密码"
+		} else if lb.IsQuestMatch && lb.AutoFillSupport {
+			lock = "支援"
 		}
 		fmt.Printf("[%02d] [%s][%s] %-22s | %-9s | %d/%d | %-5s | %-14s | ID=%s\n",
 			i+1, mode, lock, lb.QuestName, lb.DifficultyLabel,

@@ -2896,7 +2896,7 @@ func TestSettingsVersionAndUpdateCheckFlow(t *testing.T) {
 		nextInfo   *ReleaseInfo
 		nextErr    error
 		openedURL  string
-		checkDone  = make(chan struct{}, 4)
+		mainQueue  = make(chan func(), 8)
 	)
 	app := NewAppState(AppOptions{
 		Version: "v1.0.0",
@@ -2906,11 +2906,7 @@ func TestSettingsVersionAndUpdateCheckFlow(t *testing.T) {
 		},
 		SaveSettings: func(config.Settings) error { return nil },
 		RunOnMain: func(fn func()) {
-			fn()
-			select {
-			case checkDone <- struct{}{}:
-			default:
-			}
+			mainQueue <- fn
 		},
 		CheckUpdate: func(_ context.Context) (*ReleaseInfo, error) {
 			mu.Lock()
@@ -2935,7 +2931,8 @@ func TestSettingsVersionAndUpdateCheckFlow(t *testing.T) {
 
 	waitCheck := func(label string) {
 		select {
-		case <-checkDone:
+		case fn := <-mainQueue:
+			fn()
 		case <-time.After(2 * time.Second):
 			t.Fatalf("%s: timed out waiting for update check callback", label)
 		}
@@ -3011,5 +3008,198 @@ func TestSettingsVersionAndUpdateCheckFlow(t *testing.T) {
 	}
 	if openedURL != DefaultReleasesURL {
 		t.Fatalf("openedURL = %q, want %q", openedURL, DefaultReleasesURL)
+	}
+}
+
+func TestAutoFillSupportBadgeAndFilter(t *testing.T) {
+	var uiMu sync.Mutex
+	mainDone := make(chan struct{}, 8)
+	runSync := func(fn func()) {
+		uiMu.Lock()
+		fn()
+		uiMu.Unlock()
+		select {
+		case mainDone <- struct{}{}:
+		default:
+		}
+	}
+
+	lobbies := []playfab.Lobby{
+		{
+			LobbyID:         "free-support-flag",
+			SessionID:       "CCXVRX3NVCAPJ3Y8",
+			CurrentPlayers:  1,
+			MaxPlayers:      4,
+			MembershipLock:  "Unlocked",
+			IsQuestMatch:    false,
+			AutoFillSupport: true,
+			QuestName:       "不限目的 · 不限风格",
+			DifficultyLabel: "INFINITY",
+			Power:           56895,
+			LeaderName:      "不开",
+			LeaderPlatform:  1,
+			PlatformLabel:   "Steam",
+			RegionLabel:     "全区/不限",
+		},
+		{
+			LobbyID:          "quest-support-open",
+			SessionID:        "DDET7FBL47JAMCJR",
+			ConnectionString: "conn-quest-support",
+			CurrentPlayers:   2,
+			MaxPlayers:       4,
+			MembershipLock:   "Unlocked",
+			IsQuestMatch:     true,
+			MatchState:       2,
+			AutoFillSupport:  true,
+			QuestID:          4223767,
+			QuestHex:         "407317",
+			QuestName:        "支援匹配房",
+			DifficultyLabel:  "PROUD",
+			Power:            25000,
+			LeaderName:       "SupportHost",
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
+			RegionLabel:      "全区/不限",
+		},
+		{
+			LobbyID:          "quest-pure-open",
+			SessionID:        "29426KK2LU1FF70C",
+			ConnectionString: "conn-quest-pure",
+			CurrentPlayers:   1,
+			MaxPlayers:       4,
+			MembershipLock:   "Unlocked",
+			IsQuestMatch:     true,
+			MatchState:       2,
+			AutoFillSupport:  false,
+			QuestID:          4240148,
+			QuestHex:         "40B314",
+			QuestName:        "纯玩家匹配房",
+			DifficultyLabel:  "INFINITY",
+			Power:            45000,
+			LeaderName:       "PureHost",
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
+			RegionLabel:      "全区/不限",
+		},
+		{
+			LobbyID:          "quest-departed-state7",
+			SessionID:        "CQ8VB3TQHR67FFEU",
+			ConnectionString: "conn-quest-departed",
+			CurrentPlayers:   1,
+			MaxPlayers:       4,
+			MembershipLock:   "Unlocked",
+			IsQuestMatch:     true,
+			MatchState:       7,
+			InProgress:       true,
+			AutoFillSupport:  false,
+			QuestID:          4240150,
+			QuestHex:         "40B316",
+			QuestName:        "超时已出发房",
+			DifficultyLabel:  "INFINITY",
+			Power:            46000,
+			LeaderName:       "DepartedHost",
+			LeaderPlatform:   1,
+			PlatformLabel:    "Steam",
+			RegionLabel:      "全区/不限",
+		},
+	}
+
+	fetcher := &mockLobbyFetcher{
+		handler: func(opts playfab.QueryOptions, _ int) (*playfab.SearchResult, error) {
+			return &playfab.SearchResult{
+				Lobbies:      lobbies,
+				RawCount:     len(lobbies),
+				TotalMatched: len(lobbies),
+				FetchedAt:    time.Now(),
+			}, nil
+		},
+	}
+
+	app := NewAppState(AppOptions{
+		Fetcher:      fetcher,
+		SaveSettings: func(config.Settings) error { return nil },
+		RunOnMain:    runSync,
+	})
+	defer app.Shutdown()
+
+	app.SetLobbies(lobbies, len(lobbies))
+
+	// Default ("仅可加入(未锁)" + "不限支援"): shows free lobby + both recruiting quest matches, hides state=7 departed room.
+	if len(app.viewLobbies) != 3 {
+		t.Fatalf("default viewLobbies = %d, want 3 (%+v)", len(app.viewLobbies), app.viewLobbies)
+	}
+
+	tester := ui.NewTester(app.View, 1260, 760)
+	if !tester.HasText("不开") || !tester.HasText("SupportHost") || !tester.HasText("PureHost") {
+		t.Fatalf("expected open free + recruiting quest lobbies visible, texts=%v", tester.Texts())
+	}
+	if tester.HasText("DepartedHost") {
+		t.Fatalf("did not expect state=7 departed quest match under onlyUnlocked")
+	}
+	if !tester.HasText("可加入") || !tester.HasText("可进·支援") {
+		t.Fatalf("expected both 可加入 and 可进·支援 status pills, texts=%v", tester.Texts())
+	}
+	if tester.HasText("锁定/进行中") {
+		t.Fatalf("did not expect 锁定/进行中 for open free or recruiting auto-support lobbies")
+	}
+
+	// Verify open free lobby with AutoFillSupport=true renders "可加入" (NOT "可进·支援") on its own.
+	app.roomMode = 2
+	app.ApplyFilters()
+	tester.Frame()
+	if len(app.viewLobbies) != 1 || app.viewLobbies[0].LobbyID != "free-support-flag" {
+		t.Fatalf("free mode viewLobbies = %+v, want free-support-flag", app.viewLobbies)
+	}
+	if !tester.HasText("可加入") || tester.HasText("可进·支援") || tester.HasText("锁定/进行中") {
+		t.Fatalf("expected open free lobby with AutoFillSupport=true to show 可加入 only, texts=%v", tester.Texts())
+	}
+
+	// Switch back to all rooms and test "不含支援": keeps free lobby + pure quest match, hides auto-support quest match.
+	app.roomMode = 0
+	app.supportFilter = "不含支援"
+	app.ApplyFilters()
+	tester.Frame()
+	if len(app.viewLobbies) != 2 {
+		t.Fatalf("不含支援 viewLobbies = %d, want 2 (%+v)", len(app.viewLobbies), app.viewLobbies)
+	}
+	if !tester.HasText("不开") || !tester.HasText("PureHost") || tester.HasText("SupportHost") {
+		t.Fatalf("不含支援 should keep free lobby and pure quest match only, texts=%v", tester.Texts())
+	}
+
+	// Test "仅含支援": shows only auto-support quest match, renders "支援" in narrow Tier 3, and sends SupportFilterOnly to server.
+	app.supportFilter = "仅含支援"
+	app.ApplyFilters()
+	if len(app.viewLobbies) != 1 || app.viewLobbies[0].LobbyID != "quest-support-open" {
+		t.Fatalf("仅含支援 viewLobbies = %+v, want only quest-support-open", app.viewLobbies)
+	}
+	tester.SetSize(580, 380)
+	tester.Frame()
+	if !tester.HasText("支援") {
+		t.Fatalf("expected Tier 3 compact 支援 badge for auto-support quest match, texts=%v", tester.Texts())
+	}
+
+	uiMu.Lock()
+	app.Refresh()
+	uiMu.Unlock()
+	select {
+	case <-mainDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Refresh")
+	}
+	calls := fetcher.snapshotCalls()
+	if len(calls) != 1 || calls[0].SupportFilter != playfab.SupportFilterOnly {
+		t.Fatalf("expected server Refresh with SupportFilterOnly, got %+v", calls)
+	}
+
+	// Turning off onlyUnlocked reveals the state=7 departed quest match as "锁定/进行中".
+	uiMu.Lock()
+	app.supportFilter = "不限支援"
+	app.onlyUnlocked = false
+	app.ApplyFilters()
+	uiMu.Unlock()
+	tester.SetSize(1260, 760)
+	tester.Frame()
+	if !tester.HasText("DepartedHost") || !tester.HasText("锁定/进行中") {
+		t.Fatalf("expected state=7 departed quest match with 锁定/进行中 badge when onlyUnlocked=false, texts=%v", tester.Texts())
 	}
 }

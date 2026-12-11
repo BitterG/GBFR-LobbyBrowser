@@ -55,6 +55,8 @@ type Lobby struct {
 	IsQuestMatch     bool
 	Crossplay        bool
 	InProgress       bool
+	MatchState       int
+	AutoFillSupport  bool
 
 	QuestID         int
 	QuestHex        string
@@ -159,13 +161,21 @@ func BuildOrderBy(s ServerSort) string {
 	}
 }
 
+// SupportFilter selects how quest-match auto-fill support (number_key22 / fill_support_character) is filtered.
+const (
+	SupportFilterAny     = 0 // 不限支援角色自动加入
+	SupportFilterExclude = 1 // 排除开启支援角色自动加入的任务匹配
+	SupportFilterOnly    = 2 // 仅显示开启支援角色自动加入的任务匹配
+)
+
 // QueryOptions controls server-side OData filtering and ordering for FindLobbies
 // so each API call fetches the most relevant rooms without triggering HTTP 429.
 type QueryOptions struct {
-	RoomMode       int        // 0=all, 1=quest match (number_key9 eq 1), 2=free lobby (number_key9 eq 0)
-	OnlyUnlocked     bool       // lobby/membershipLock eq 'Unlocked' and number_key22 eq 0
+	RoomMode         int        // 0=all, 1=quest match (number_key9 eq 1), 2=free lobby (number_key9 eq 0)
+	OnlyUnlocked     bool       // lobby/membershipLock eq 'Unlocked' (plus number_key10 le 2 for quest match)
 	OnlyNoPassword   bool       // string_key3 eq '5555555555'
 	HideFull         bool       // lobby/memberCountRemaining gt 0
+	SupportFilter    int        // 0=any, 1=exclude auto-fill support quest match, 2=only auto-fill support quest match
 	RegionFilter     string     // "", "全部地区", "全区/不限", "日本", "亚洲", "北美", "欧洲", "其他"
 	DifficultyFilter string     // "", "全部难度", "INFINITY", "CHAOS++", "CHAOS+", "CHAOS", "PROUD", ...
 	SortMode         ServerSort // PlayFab OrderBy clause (default SortNewest = "")
@@ -223,8 +233,15 @@ func BuildFilter(opts QueryOptions) string {
 	}
 
 	var parts []string
+	effectiveRoomMode := opts.RoomMode
+	if opts.SupportFilter == SupportFilterOnly && effectiveRoomMode == 0 {
+		effectiveRoomMode = 1
+	}
 	if opts.OnlyUnlocked {
-		parts = append(parts, "lobby/membershipLock eq 'Unlocked'", "number_key22 eq 0")
+		parts = append(parts, "lobby/membershipLock eq 'Unlocked'")
+		if effectiveRoomMode == 1 {
+			parts = append(parts, "number_key10 le 2")
+		}
 	}
 	if opts.HideFull {
 		parts = append(parts, "lobby/memberCountRemaining gt 0")
@@ -232,15 +249,23 @@ func BuildFilter(opts QueryOptions) string {
 	if opts.OnlyNoPassword {
 		parts = append(parts, "string_key3 eq '5555555555'")
 	}
-	switch opts.RoomMode {
+	switch effectiveRoomMode {
 	case 1:
 		parts = append(parts, "number_key9 eq 1")
 	case 2:
 		parts = append(parts, "number_key9 eq 0")
 	}
+	if effectiveRoomMode == 1 {
+		switch opts.SupportFilter {
+		case SupportFilterExclude:
+			parts = append(parts, "number_key22 eq 0")
+		case SupportFilterOnly:
+			parts = append(parts, "number_key22 eq 1")
+		}
+	}
 	if code, isOther, ok := gamedata.RegionCodeFromLabel(opts.RegionFilter); ok {
 		regKey := "number_key5"
-		if opts.RoomMode == 1 {
+		if effectiveRoomMode == 1 {
 			regKey = "number_key19"
 		}
 		if isOther {
@@ -259,7 +284,7 @@ func BuildFilter(opts QueryOptions) string {
 			parts = append(parts, fmt.Sprintf("number_key12 le %d", opts.QuestIDMax))
 		}
 	} else if rank, minID, maxID, ok := gamedata.DifficultyRankFromFilter(opts.DifficultyFilter); ok {
-		if opts.RoomMode == 2 {
+		if effectiveRoomMode == 2 {
 			parts = append(parts, fmt.Sprintf("number_key2 eq %d", rank))
 		} else {
 			parts = append(parts, fmt.Sprintf("number_key12 ge %d", minID), fmt.Sprintf("number_key12 le %d", maxID))
@@ -632,8 +657,10 @@ func ParseRawLobby(raw rawLobby) Lobby {
 	}
 
 	isQuestMatch := atoiDefault(sd["number_key9"], 0) == 1
+	matchState := atoiDefault(sd["number_key10"], 0)
+	autoFillSupport := atoiDefault(sd["number_key22"], 0) == 1
 	isLocked := strings.EqualFold(raw.MembershipLock, "Locked")
-	inProgress := isLocked || atoiDefault(sd["number_key22"], 0) == 1
+	inProgress := isLocked || (isQuestMatch && matchState >= 3)
 
 	var questName string
 	var diffLabel string
@@ -699,6 +726,8 @@ func ParseRawLobby(raw rawLobby) Lobby {
 		IsQuestMatch:     isQuestMatch,
 		Crossplay:        atoiDefault(sd["number_key1"], 0) == 1,
 		InProgress:       inProgress,
+		MatchState:       matchState,
+		AutoFillSupport:  autoFillSupport,
 		QuestID:          questID,
 		QuestHex:         gamedata.QuestHex(questID),
 		QuestName:        questName,
