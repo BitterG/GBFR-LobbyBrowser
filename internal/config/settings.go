@@ -6,6 +6,8 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 )
 
 const (
@@ -29,6 +31,9 @@ const (
 	MaxOverlayWidth           = 960
 	DefaultOverlayHeight      = 198
 	MinOverlayHeight          = 160
+	MaxSupportMasteryLevel    = 55
+	MaxSupportPower           = 200000
+	MaxSupportQuestRank       = 15
 )
 
 // Settings stores user-configurable UI and overlay preferences.
@@ -40,6 +45,14 @@ type Settings struct {
 	OverlayBgOpacity   float64 `json:"overlay_bg_opacity"`
 	OverlayWidth       int     `json:"overlay_width"`
 	OverlayHeight      int     `json:"overlay_height"`
+
+	SupportFilterEnabled       bool     `json:"support_filter_enabled"`
+	SupportExcludeCharas       []string `json:"support_exclude_charas,omitempty"`
+	SupportExcludeTraits       []string `json:"support_exclude_traits,omitempty"`
+	SupportExcludeSigils   []string `json:"support_exclude_sigils,omitempty"`
+	SupportMinMasteryLevel    int      `json:"support_min_mastery_level,omitempty"`
+	SupportMinPower           int      `json:"support_min_power,omitempty"`
+	SupportQuestRankOverride  int      `json:"support_quest_rank_override,omitempty"`
 }
 
 // DefaultSettings returns the out-of-the-box configuration.
@@ -164,7 +177,54 @@ func (s Settings) Normalized() Settings {
 	} else if s.OverlayHeight < MinOverlayHeight {
 		s.OverlayHeight = MinOverlayHeight
 	}
+	s.SupportExcludeCharas = normalizeHashList(s.SupportExcludeCharas)
+	s.SupportExcludeTraits = normalizeHashList(s.SupportExcludeTraits)
+	s.SupportExcludeSigils = normalizeHashList(s.SupportExcludeSigils)
+	if s.SupportMinMasteryLevel < 0 {
+		s.SupportMinMasteryLevel = 0
+	} else if s.SupportMinMasteryLevel > MaxSupportMasteryLevel {
+		s.SupportMinMasteryLevel = MaxSupportMasteryLevel
+	}
+	if s.SupportMinPower < 0 {
+		s.SupportMinPower = 0
+	} else if s.SupportMinPower > MaxSupportPower {
+		s.SupportMinPower = MaxSupportPower
+	}
+	if s.SupportQuestRankOverride < 0 {
+		s.SupportQuestRankOverride = 0
+	} else if s.SupportQuestRankOverride > MaxSupportQuestRank {
+		s.SupportQuestRankOverride = MaxSupportQuestRank
+	}
 	return s
+}
+
+func normalizeHashList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		t := strings.ToUpper(strings.TrimSpace(raw))
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "0X") {
+			t = "0x" + t[2:]
+		} else {
+			t = "0x" + t
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // DefaultSettingsPath returns os.UserConfigDir()/GBFR-LobbyBrowser/settings.json.

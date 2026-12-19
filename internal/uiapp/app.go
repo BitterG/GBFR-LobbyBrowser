@@ -180,7 +180,14 @@ type AppState struct {
 	runOnMain    func(func())
 	nowFn        func() time.Time
 
-	settingsOpen bool
+	settingsOpen      bool
+	supportFilterOpen bool
+
+	supportTraitSearch string
+	ghostLoaded        bool
+	ghostStatus        gamejoin.GhostStatus
+	ghostErr           string
+	ghostMsg           string
 
 	appVersion          string
 	checkUpdate         UpdateChecker
@@ -785,8 +792,12 @@ func (a *AppState) CheckBridge() {
 		}
 		ready := err == nil && st != nil && st.OK && st.Ready && st.HasHook
 		a.runOnMain(func() {
+			wasReady := a.bridgeReady
 			a.bridgeChecked = true
 			a.bridgeReady = ready
+			if ready && !wasReady {
+				a.syncGhostConfigAsync(false)
+			}
 			a.invalidate()
 		})
 	}()
@@ -807,9 +818,13 @@ func (a *AppState) checkBridgeIfIdle() {
 		}
 		ready := err == nil && st != nil && st.OK && st.Ready && st.HasHook
 		a.runOnMain(func() {
+			wasReady := a.bridgeReady
 			changed := !a.bridgeChecked || a.bridgeReady != ready
 			a.bridgeChecked = true
 			a.bridgeReady = ready
+			if ready && !wasReady {
+				a.syncGhostConfigAsync(false)
+			}
 			if changed {
 				a.invalidate()
 			}
@@ -1386,10 +1401,10 @@ func (a *AppState) View(c *ui.Context) {
 		a.pendingToast = ""
 	}
 
-	if !a.pwModalOpen && !a.settingsOpen && c.Shortcut(0, ui.KeyF5) {
+	if !a.pwModalOpen && !a.settingsOpen && !a.supportFilterOpen && c.Shortcut(0, ui.KeyF5) {
 		a.Refresh()
 	}
-	if !a.pwModalOpen && !a.settingsOpen && c.Shortcut(ui.Cmd, ui.KeyC) {
+	if !a.pwModalOpen && !a.settingsOpen && !a.supportFilterOpen && c.Shortcut(ui.Cmd, ui.KeyC) {
 		if lb, ok := a.selectedLobby(); ok {
 			a.copySession(c, lb)
 		}
@@ -1416,6 +1431,7 @@ func (a *AppState) View(c *ui.Context) {
 
 	a.renderUpdatePrompt(c)
 	a.renderSettingsModal(c)
+	a.renderSupportFilterModal(c)
 	a.renderPasswordModal(c)
 }
 
@@ -1521,6 +1537,13 @@ func (a *AppState) renderHeader(c *ui.Context) {
 			}
 			if ui.PrimaryButton(c, btnLabel).Disabled(a.loading || cd > 0).Clicked() {
 				a.Refresh()
+			}
+
+			if ui.Button(c, a.supportFilterButtonLabel()).Clicked() {
+				c.CloseToast("")
+				a.supportFilterOpen = true
+				a.ghostMsg = ""
+				a.refreshGhostStatusAsync()
 			}
 
 			if ui.Button(c, "设置").Clicked() {

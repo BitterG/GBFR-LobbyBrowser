@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -21,7 +22,7 @@ func TestDefaultSettingsAndMissingFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFrom missing file returned error: %v", err)
 	}
-	if loaded != def {
+	if !reflect.DeepEqual(loaded, def) {
 		t.Fatalf("LoadFrom missing = %+v, want %+v", loaded, def)
 	}
 }
@@ -143,7 +144,7 @@ func TestSettingsClamping(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := tc.in.Normalized()
-			if got != tc.want {
+			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("Normalized() = %+v, want %+v", got, tc.want)
 			}
 		})
@@ -182,7 +183,7 @@ func TestAtomicSaveAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFrom failed: %v", err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("reloaded = %+v, want %+v", got, want)
 	}
 
@@ -203,7 +204,7 @@ func TestAtomicSaveAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFrom zeroBg failed: %v", err)
 	}
-	if gotZero != zeroBg {
+	if !reflect.DeepEqual(gotZero, zeroBg) {
 		t.Fatalf("reloaded zeroBg = %+v, want %+v", gotZero, zeroBg)
 	}
 
@@ -253,7 +254,46 @@ func TestLoadCorruptJSONReturnsDefaultsAndError(t *testing.T) {
 	if err == nil {
 		t.Fatalf("expected error on corrupt JSON")
 	}
-	if got != DefaultSettings() {
+	if !reflect.DeepEqual(got, DefaultSettings()) {
 		t.Fatalf("expected defaults on corrupt JSON, got %+v", got)
+	}
+}
+
+func TestSupportFilterHashNormalization(t *testing.T) {
+	in := Settings{
+		SupportFilterEnabled:   true,
+		SupportExcludeCharas:   []string{" 0x2a26b1b2 ", "2A26B1B2", "0xA4ACBA76", ""},
+		SupportExcludeTraits:   []string{"a8a3163b", "0xA8A3163B"},
+		SupportMinMasteryLevel:   99,
+		SupportMinPower:          999999,
+		SupportQuestRankOverride: 99,
+	}
+	got := in.Normalized()
+	wantCharas := []string{"0x2A26B1B2", "0xA4ACBA76"}
+	wantTraits := []string{"0xA8A3163B"}
+	if !reflect.DeepEqual(got.SupportExcludeCharas, wantCharas) {
+		t.Fatalf("charas = %v, want %v", got.SupportExcludeCharas, wantCharas)
+	}
+	if !reflect.DeepEqual(got.SupportExcludeTraits, wantTraits) {
+		t.Fatalf("traits = %v, want %v", got.SupportExcludeTraits, wantTraits)
+	}
+	if got.SupportMinMasteryLevel != MaxSupportMasteryLevel {
+		t.Fatalf("min mastery = %d, want %d", got.SupportMinMasteryLevel, MaxSupportMasteryLevel)
+	}
+	neg := Settings{SupportMinMasteryLevel: -5, SupportMinPower: -100, SupportQuestRankOverride: -1}.Normalized()
+	if neg.SupportMinMasteryLevel != 0 {
+		t.Fatalf("negative min mastery = %d, want 0", neg.SupportMinMasteryLevel)
+	}
+	if got.SupportMinPower != MaxSupportPower {
+		t.Fatalf("min power = %d, want %d", got.SupportMinPower, MaxSupportPower)
+	}
+	if neg.SupportMinPower != 0 {
+		t.Fatalf("negative min power = %d, want 0", neg.SupportMinPower)
+	}
+	if got.SupportQuestRankOverride != MaxSupportQuestRank {
+		t.Fatalf("quest rank = %d, want %d", got.SupportQuestRankOverride, MaxSupportQuestRank)
+	}
+	if neg.SupportQuestRankOverride != 0 {
+		t.Fatalf("negative quest rank = %d, want 0", neg.SupportQuestRankOverride)
 	}
 }

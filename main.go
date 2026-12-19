@@ -170,9 +170,19 @@ func main() {
 	}
 }
 
-// bridgeAdapter adapts *gamejoin.Client to uiapp.JoinBridge, uiapp.LobbyJoiner, and uiapp.PartyMonitor.
+// bridgeAdapter adapts *gamejoin.Client to uiapp.JoinBridge, uiapp.LobbyJoiner, uiapp.PartyMonitor, and uiapp.GhostBridge.
 type bridgeAdapter struct {
 	client *gamejoin.Client
+}
+
+var _ uiapp.GhostBridge = (*bridgeAdapter)(nil)
+
+func (b *bridgeAdapter) GetGhostStatus(ctx context.Context) (gamejoin.GhostStatus, error) {
+	return b.client.GetGhostStatus(ctx)
+}
+
+func (b *bridgeAdapter) UpdateGhostConfig(ctx context.Context, cfg gamejoin.GhostConfig) (gamejoin.GhostStatus, error) {
+	return b.client.UpdateGhostConfig(ctx, cfg)
 }
 
 func (b *bridgeAdapter) CheckHealth(ctx context.Context) (*gamejoin.HealthStatus, error) {

@@ -9,6 +9,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstddef>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -94,7 +96,7 @@ struct GameRichPresenceJoinRequested_t {
 using JoinCallbackFn = void(__fastcall*)(void*, const GameRichPresenceJoinRequested_t*);
 
 constexpr uint32_t kJoinCallbackID = 0x151;
-constexpr const char* kBridgeBuild = "2026-12-09.3";
+constexpr const char* kBridgeBuild = "2026-12-19.9";
 constexpr uint16_t kBridgePort = 28810;
 constexpr DWORD kErrDeviceNotConnected = 1167;
 constexpr ULONGLONG kPartySampleIntervalMs = 1000;
@@ -572,6 +574,9 @@ struct PeerIdentity {
 
 CRITICAL_SECTION g_peerMetaLock;
 bool g_peerMetaLockInit = false;
+CRITICAL_SECTION g_ghostLock;
+bool g_ghostLockInit = false;
+
 constexpr size_t kMaxPeerMetaEntries = 256;
 std::unordered_map<std::string, PeerIdentity> g_peerMetaByEntityId;
 std::string g_lastIdContainer;
@@ -4836,7 +4841,902 @@ bool TryInstallQuestMatchHooks() {
     return true;
 }
 
+// --- Ghost / Fill-Support Character Filter & Custom Extension ----------------
+// Verified against granblue_fantasy_relink.exe (2026-12-03 patch):
+//   - ApplyGhostBufferedListEmpty::slot9 (0x141d2fba0) selects up to 3 0x508-byte
+//     candidates from GhostManager[+0x20..+0x28] into MultiContainer+0x3250/3270/3290.
+//   - sub_14049c890 serializes JSON "exclusion_chara_ids" in supporter/get_matching_list
+//     (0x141d24e91) and supporter/get_list (0x141d26dec).
+//   - g_ppSigilMgr (qword_147d24178) maps ANY sigil item hash (GEEN_*, all tiers) to
+//     primaryTraitHash at entry[+0x00] and fixed secondaryTraitHash at entry[+0x04].
+constexpr size_t kGhostEntrySize = 0x508;
+constexpr size_t kGhostSigilSlots = 13;
+constexpr uint32_t kGhostEmptyHash = 0x887AE0B0u;
+constexpr uint32_t kGhostMaxMasteryLevel = 55u;
+constexpr uint32_t kGhostMaxMinPower = 200000u;
+
+// chara_master_exp.tbl 2.0.2 (index 1 = MLv 1, indices 51..55 = post-50 stars).
+constexpr uint32_t kMasterExpThresholds[kGhostMaxMasteryLevel + 1] = {
+    0u, 0u, 3000u, 6000u, 9000u, 12000u, 15000u, 20000u, 25000u, 30000u,
+    37500u, 45000u, 52500u, 60000u, 67500u, 77500u, 87500u, 97500u, 109500u, 121500u,
+    136500u, 151500u, 166500u, 181500u, 198500u, 215500u, 232500u, 249500u, 269500u, 289500u,
+    339500u, 389500u, 439500u, 489500u, 539500u, 589500u, 639500u, 689500u, 739500u, 789500u,
+    864500u, 939500u, 1014500u, 1089500u, 1164500u, 1239500u, 1314500u, 1389500u, 1464500u, 1539500u,
+    1639499u, 1839499u, 2089499u, 2409499u, 2809499u, 3309499u,
+};
+
+uint8_t MasterLevelFromMsp(uint32_t msp) {
+    uint8_t lv = 1;
+    for (uint32_t i = 2; i <= kGhostMaxMasteryLevel; ++i) {
+        if (msp >= kMasterExpThresholds[i]) {
+            lv = static_cast<uint8_t>(i);
+        } else {
+            break;
+        }
+    }
+    return lv;
+}
+
+using FnApplyGhostBuffered = void(__fastcall*)(void* self);
+using FnSerializeExclCharaIds = void(__fastcall*)(void* jsonObj, void* tmpNameBuf, void* vecPtr);
+using FnSetJsonInt64Field = double(__fastcall*)(void* jsonObj, void* tmpNameBuf, const char* key, const int64_t* valPtr);
+
+struct GhostExclJsonVal {
+    uint32_t type;
+    uint32_t pad;
+    uint64_t val;
+};
+struct GhostVecHdr {
+    GhostExclJsonVal* begin;
+    GhostExclJsonVal* end;
+    GhostExclJsonVal* cap;
+};
+
+struct GhostSigilSlotSnap {
+    uint32_t sigilHash = 0;
+    uint32_t primaryTraitHash = 0;
+    uint32_t secondaryTraitHash = 0;
+    uint8_t level = 0;
+};
+
+struct GhostCandidateSnap {
+    uint32_t charaId = 0;
+    uint32_t masterExp = 0;
+    uint32_t power = 0;
+    uint8_t masteryLevel = 1;
+    uint8_t sigilCount = 0;
+    std::string playerName;
+    uint32_t abilities[4]{};
+    GhostSigilSlotSnap sigils[kGhostSigilSlots]{};
+    bool kept = true;
+    std::string reason;
+};
+
+uintptr_t* g_ppGhostMgr = nullptr;
+uintptr_t* g_ppMultiContainer = nullptr;
+uintptr_t* g_ppSigilMgr = nullptr;
+
+void** g_vtableApplyGhostSlot = nullptr;
+FnApplyGhostBuffered g_origApplyGhostBuffered = nullptr;
+std::atomic<bool> g_hasGhostHook{false};
+
+uint8_t* g_exclCharaFnAddr = nullptr;
+uint8_t g_exclCharaOrigBytes[16]{};
+void* g_exclCharaTrampoline = nullptr;
+FnSerializeExclCharaIds g_origSerializeExclCharaIds = nullptr;
+std::atomic<bool> g_hasGhostServerExclHook{false};
+
+uint8_t* g_setJsonIntFnAddr = nullptr;
+uint8_t g_setJsonIntOrigBytes[16]{};
+void* g_setJsonIntTrampoline = nullptr;
+FnSetJsonInt64Field g_origSetJsonInt64Field = nullptr;
+void* g_questRankCallsiteRetAddr = nullptr;
+std::atomic<bool> g_hasGhostQuestRankHook{false};
+std::atomic<uint32_t> g_ghostQuestRankOverride{0}; // 0 = follow quest, 1..15 = force supporter/get_matching_list quest_rank
+std::atomic<int64_t> g_ghostLastOrigQuestRank{-1};
+std::atomic<int64_t> g_ghostLastSentQuestRank{-1};
+
+std::atomic<bool> g_ghostFilterEnabled{false};
+std::vector<uint32_t> g_ghostExcludeCharasVec;
+std::unordered_set<uint32_t> g_ghostExcludeCharas;
+std::unordered_set<uint32_t> g_ghostExcludeTraits;
+std::unordered_set<uint32_t> g_ghostExcludeSigils;
+std::atomic<uint32_t> g_ghostMinMasteryLevel{0};
+std::atomic<uint32_t> g_ghostMinPower{0};
+std::vector<std::vector<uint8_t>> g_ghostCustomBuilds; // Reserved for custom 0x508 support injection
+
+std::vector<GhostCandidateSnap> g_lastGhostCandidates;
+uint64_t g_ghostTotalSeen = 0;
+uint64_t g_ghostTotalKept = 0;
+uint64_t g_ghostTotalFiltered = 0;
+
+bool LookupSigilTraitsReadOnly(uint32_t sigilHash, uint32_t& outPrimary, uint32_t& outFixedSecondary) {
+    outPrimary = 0;
+    outFixedSecondary = 0;
+    if (sigilHash == 0 || sigilHash == kGhostEmptyHash || !g_ppSigilMgr) return false;
+    uint64_t mgr = 0;
+    if (!SafeReadU64(reinterpret_cast<uintptr_t>(g_ppSigilMgr), mgr) || !IsValidUserPtr(static_cast<uintptr_t>(mgr))) {
+        return false;
+    }
+    uint32_t mask = 0;
+    uint64_t sentinel = 0;
+    uint64_t buckets = 0;
+    if (!SafeReadU32(static_cast<uintptr_t>(mgr) + 0x30, mask) ||
+        !SafeReadU64(static_cast<uintptr_t>(mgr) + 0x08, sentinel) ||
+        !SafeReadU64(static_cast<uintptr_t>(mgr) + 0x18, buckets) ||
+        !IsValidUserPtr(static_cast<uintptr_t>(buckets))) {
+        return false;
+    }
+    if (mask == 0 || mask > 0xFFFF) return false;
+    uint32_t idx = sigilHash & mask;
+    uint64_t endNode = 0;
+    uint64_t node = 0;
+    uintptr_t bktAddr = static_cast<uintptr_t>(buckets) + static_cast<size_t>(idx) * 16;
+    if (!SafeReadU64(bktAddr, endNode) || !SafeReadU64(bktAddr + 8, node)) {
+        return false;
+    }
+    for (int step = 0; step < 64 && node != 0 && node != sentinel; ++step) {
+        if (!IsValidUserPtr(static_cast<uintptr_t>(node))) break;
+        uint32_t key = 0;
+        if (!SafeReadU32(static_cast<uintptr_t>(node) + 0x10, key)) break;
+        if (key == sigilHash) {
+            uint64_t entry = 0;
+            if (!SafeReadU64(static_cast<uintptr_t>(node) + 0x18, entry) || !IsValidUserPtr(static_cast<uintptr_t>(entry))) {
+                return false;
+            }
+            SafeReadU32(static_cast<uintptr_t>(entry) + 0x00, outPrimary);
+            SafeReadU32(static_cast<uintptr_t>(entry) + 0x04, outFixedSecondary);
+            return outPrimary != 0;
+        }
+        if (node == endNode) break;
+        if (!SafeReadU64(static_cast<uintptr_t>(node) + 0x08, node)) break;
+    }
+    return false;
+}
+
+void FormatHexU32(char out[12], uint32_t v) {
+    std::snprintf(out, 12, "0x%08X", static_cast<unsigned int>(v));
+}
+
+void SnapshotGhostCandidate(const uint8_t* entry, GhostCandidateSnap& snap) {
+    snap = GhostCandidateSnap{};
+    std::memcpy(&snap.charaId, entry + 0x2B8, sizeof(uint32_t));
+    std::memcpy(&snap.masterExp, entry + 0x2C0, sizeof(uint32_t));
+    std::memcpy(&snap.power, entry + 0x40C, sizeof(uint32_t));
+    snap.masteryLevel = MasterLevelFromMsp(snap.masterExp);
+    char nameBuf[49]{};
+    std::memcpy(nameBuf, entry + 0x2DA, 48);
+    nameBuf[48] = '\0';
+    snap.playerName = nameBuf;
+    for (int i = 0; i < 4; ++i) {
+        std::memcpy(&snap.abilities[i], entry + 0x198 + i * 4, sizeof(uint32_t));
+    }
+    for (size_t i = 0; i < kGhostSigilSlots; ++i) {
+        GhostSigilSlotSnap& s = snap.sigils[i];
+        std::memcpy(&s.sigilHash, entry + 0x1E4 + i * 4, sizeof(uint32_t));
+        std::memcpy(&s.secondaryTraitHash, entry + 0x218 + i * 4, sizeof(uint32_t));
+        s.level = entry[0x24C + i];
+        if (s.sigilHash != 0 && s.sigilHash != kGhostEmptyHash) {
+            snap.sigilCount++;
+        }
+        uint32_t fixedSec = 0;
+        if (LookupSigilTraitsReadOnly(s.sigilHash, s.primaryTraitHash, fixedSec)) {
+            if ((s.secondaryTraitHash == 0 || s.secondaryTraitHash == kGhostEmptyHash) &&
+                fixedSec != 0 && fixedSec != kGhostEmptyHash) {
+                s.secondaryTraitHash = fixedSec;
+            }
+        }
+    }
+}
+
+bool ShouldKeepGhostLocked(const GhostCandidateSnap& snap, std::string& outReason, bool& outSoftFail) {
+    outSoftFail = false;
+    if (!g_ghostFilterEnabled.load(std::memory_order_acquire)) {
+        outReason = "filter_disabled";
+        return true;
+    }
+    if (snap.charaId == 0 || snap.charaId == kGhostEmptyHash) {
+        outReason = "empty_chara";
+        return false;
+    }
+    if (g_ghostExcludeCharas.count(snap.charaId) != 0) {
+        char hx[12];
+        FormatHexU32(hx, snap.charaId);
+        outReason = std::string("excluded_chara:") + hx;
+        return false;
+    }
+    for (size_t i = 0; i < kGhostSigilSlots; ++i) {
+        const GhostSigilSlotSnap& s = snap.sigils[i];
+        if (s.sigilHash != 0 && s.sigilHash != kGhostEmptyHash && g_ghostExcludeSigils.count(s.sigilHash) != 0) {
+            char hx[12];
+            FormatHexU32(hx, s.sigilHash);
+            outReason = std::string("excluded_sigil:") + hx;
+            return false;
+        }
+        if (s.primaryTraitHash != 0 && s.primaryTraitHash != kGhostEmptyHash && g_ghostExcludeTraits.count(s.primaryTraitHash) != 0) {
+            char hx[12];
+            FormatHexU32(hx, s.primaryTraitHash);
+            outReason = std::string("excluded_trait:") + hx;
+            return false;
+        }
+        if (s.secondaryTraitHash != 0 && s.secondaryTraitHash != kGhostEmptyHash && g_ghostExcludeTraits.count(s.secondaryTraitHash) != 0) {
+            char hx[12];
+            FormatHexU32(hx, s.secondaryTraitHash);
+            outReason = std::string("excluded_trait:") + hx;
+            return false;
+        }
+    }
+    uint32_t minPower = g_ghostMinPower.load(std::memory_order_acquire);
+    if (minPower > 0 && snap.power < minPower) {
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "low_power:%u<%u",
+                      static_cast<unsigned int>(snap.power),
+                      static_cast<unsigned int>(minPower));
+        outReason = buf;
+        outSoftFail = true;
+        return false;
+    }
+    uint32_t minMastery = g_ghostMinMasteryLevel.load(std::memory_order_acquire);
+    if (minMastery > 0 && static_cast<uint32_t>(snap.masteryLevel) < minMastery) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "low_mastery:%u<%u",
+                      static_cast<unsigned int>(snap.masteryLevel),
+                      static_cast<unsigned int>(minMastery));
+        outReason = buf;
+        outSoftFail = true;
+        return false;
+    }
+    outReason = "ok";
+    return true;
+}
+
+void ApplyCustomSupportBuildsLocked() {
+    if (g_ghostCustomBuilds.empty() || !g_ppMultiContainer) return;
+    uint64_t container = 0;
+    if (!SafeReadU64(reinterpret_cast<uintptr_t>(g_ppMultiContainer), container) ||
+        !IsValidUserPtr(static_cast<uintptr_t>(container))) {
+        return;
+    }
+    static const size_t kSlotPtrOffsets[3] = {0x3250, 0x3270, 0x3290};
+    size_t count = g_ghostCustomBuilds.size();
+    if (count > 3) count = 3;
+    for (size_t i = 0; i < count; ++i) {
+        if (g_ghostCustomBuilds[i].size() != kGhostEntrySize) continue;
+        uint64_t slotPtr = 0;
+        if (!SafeReadU64(static_cast<uintptr_t>(container) + kSlotPtrOffsets[i], slotPtr) ||
+            !IsValidUserPtr(static_cast<uintptr_t>(slotPtr)) ||
+            !IsReadableRange(reinterpret_cast<const void*>(slotPtr), kGhostEntrySize)) {
+            continue;
+        }
+        std::memcpy(reinterpret_cast<void*>(slotPtr), g_ghostCustomBuilds[i].data(), kGhostEntrySize);
+        uint32_t flags = 0;
+        std::memcpy(&flags, reinterpret_cast<const void*>(slotPtr + 0x2D4), sizeof(uint32_t));
+        flags = (flags | 2u) & ~4u; // bit 1 = is_fill_support, clear bit 2 (preset)
+        std::memcpy(reinterpret_cast<void*>(slotPtr + 0x2D4), &flags, sizeof(uint32_t));
+    }
+}
+
+void __fastcall HookedApplyGhostBuffered(void* self) {
+    if (self && IsReadableRange(self, 0x40)) {
+        uint32_t mode = 0;
+        std::memcpy(&mode, reinterpret_cast<const uint8_t*>(self) + 0x38, sizeof(uint32_t));
+        if (mode == 1 && g_ppGhostMgr) {
+            uint64_t ghostMgr = 0;
+            if (SafeReadU64(reinterpret_cast<uintptr_t>(g_ppGhostMgr), ghostMgr) &&
+                IsValidUserPtr(static_cast<uintptr_t>(ghostMgr))) {
+                uint64_t vecBegin = 0, vecEnd = 0;
+                if (SafeReadU64(static_cast<uintptr_t>(ghostMgr) + 0x20, vecBegin) &&
+                    SafeReadU64(static_cast<uintptr_t>(ghostMgr) + 0x28, vecEnd) &&
+                    vecBegin != 0 && vecEnd > vecBegin &&
+                    ((vecEnd - vecBegin) % kGhostEntrySize) == 0 &&
+                    ((vecEnd - vecBegin) / kGhostEntrySize) <= 64 &&
+                    IsReadableRange(reinterpret_cast<const void*>(vecBegin), static_cast<size_t>(vecEnd - vecBegin))) {
+                    size_t total = static_cast<size_t>((vecEnd - vecBegin) / kGhostEntrySize);
+                    uint8_t* basePtr = reinterpret_cast<uint8_t*>(vecBegin);
+                    std::vector<GhostCandidateSnap> snaps;
+                    snaps.reserve(total);
+                    std::vector<size_t> keptIndices;
+                    keptIndices.reserve(total);
+
+                    bool filterOn = g_ghostFilterEnabled.load(std::memory_order_acquire);
+                    uint32_t minPowerVal = g_ghostMinPower.load(std::memory_order_acquire);
+                    std::vector<size_t> fallbackIndices;
+                    fallbackIndices.reserve(total);
+                    EnterCriticalSection(&g_ghostLock);
+                    for (size_t i = 0; i < total; ++i) {
+                        uint8_t* entryPtr = basePtr + i * kGhostEntrySize;
+                        GhostCandidateSnap snap;
+                        SnapshotGhostCandidate(entryPtr, snap);
+                        bool softFail = false;
+                        snap.kept = ShouldKeepGhostLocked(snap, snap.reason, softFail);
+                        if (snap.kept) {
+                            keptIndices.push_back(i);
+                        } else if (filterOn && softFail) {
+                            fallbackIndices.push_back(i);
+                        }
+                        snaps.push_back(snap);
+                    }
+                    // Prioritize higher mastery, higher power, and fuller sigils for the top-3 slots.
+                    if (filterOn) {
+                        std::stable_sort(keptIndices.begin(), keptIndices.end(), [&](size_t a, size_t b) {
+                            const GhostCandidateSnap& sa = snaps[a];
+                            const GhostCandidateSnap& sb = snaps[b];
+                            if (sa.masteryLevel != sb.masteryLevel) return sa.masteryLevel > sb.masteryLevel;
+                            if (sa.power != sb.power) return sa.power > sb.power;
+                            return sa.sigilCount > sb.sigilCount;
+                        });
+                        // If strict power/mastery matches don't fill 3 slots, backfill with the strongest
+                        // allowed-character / trait-clean candidates instead of falling back to other characters.
+                        if (keptIndices.size() < 3 && !fallbackIndices.empty()) {
+                            std::stable_sort(fallbackIndices.begin(), fallbackIndices.end(), [&](size_t a, size_t b) {
+                                const GhostCandidateSnap& sa = snaps[a];
+                                const GhostCandidateSnap& sb = snaps[b];
+                                if (minPowerVal > 0) {
+                                    if (sa.power != sb.power) return sa.power > sb.power;
+                                    if (sa.masteryLevel != sb.masteryLevel) return sa.masteryLevel > sb.masteryLevel;
+                                } else {
+                                    if (sa.masteryLevel != sb.masteryLevel) return sa.masteryLevel > sb.masteryLevel;
+                                    if (sa.power != sb.power) return sa.power > sb.power;
+                                }
+                                return sa.sigilCount > sb.sigilCount;
+                            });
+                            size_t need = 3 - keptIndices.size();
+                            for (size_t k = 0; k < fallbackIndices.size() && k < need; ++k) {
+                                size_t idx = fallbackIndices[k];
+                                snaps[idx].kept = true;
+                                snaps[idx].reason = std::string("fallback_") + snaps[idx].reason;
+                                keptIndices.push_back(idx);
+                            }
+                        }
+                    }
+                    for (const GhostCandidateSnap& sn : snaps) {
+                        if (sn.kept) {
+                            g_ghostTotalKept++;
+                        } else {
+                            g_ghostTotalFiltered++;
+                        }
+                        g_ghostTotalSeen++;
+                    }
+                    g_lastGhostCandidates.swap(snaps);
+                    LeaveCriticalSection(&g_ghostLock);
+
+                    if (filterOn && !keptIndices.empty()) {
+                        std::vector<uint8_t> reordered(keptIndices.size() * kGhostEntrySize);
+                        for (size_t dst = 0; dst < keptIndices.size(); ++dst) {
+                            std::memcpy(reordered.data() + dst * kGhostEntrySize,
+                                        basePtr + keptIndices[dst] * kGhostEntrySize,
+                                        kGhostEntrySize);
+                        }
+                        std::memcpy(basePtr, reordered.data(), reordered.size());
+                        uint64_t newEnd = vecBegin + static_cast<uint64_t>(keptIndices.size()) * kGhostEntrySize;
+                        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(ghostMgr) + 0x28), &newEnd, sizeof(uint64_t));
+                    } else if (filterOn && keptIndices.size() < total) {
+                        uint64_t newEnd = vecBegin;
+                        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(ghostMgr) + 0x28), &newEnd, sizeof(uint64_t));
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_origApplyGhostBuffered) {
+        g_origApplyGhostBuffered(self);
+    }
+
+    if (self && IsReadableRange(self, 0x40)) {
+        uint32_t mode = 0;
+        std::memcpy(&mode, reinterpret_cast<const uint8_t*>(self) + 0x38, sizeof(uint32_t));
+        if (mode == 1) {
+            EnterCriticalSection(&g_ghostLock);
+            ApplyCustomSupportBuildsLocked();
+            LeaveCriticalSection(&g_ghostLock);
+        }
+    }
+}
+
+void __fastcall HookedSerializeExclCharaIds(void* jsonObj, void* tmpNameBuf, void* vecPtr) {
+    if (!g_origSerializeExclCharaIds) return;
+    if (!g_ghostFilterEnabled.load(std::memory_order_acquire) || !vecPtr || !IsReadableRange(vecPtr, sizeof(GhostVecHdr))) {
+        g_origSerializeExclCharaIds(jsonObj, tmpNameBuf, vecPtr);
+        return;
+    }
+
+    std::vector<uint32_t> extra;
+    EnterCriticalSection(&g_ghostLock);
+    extra = g_ghostExcludeCharasVec;
+    LeaveCriticalSection(&g_ghostLock);
+    if (extra.empty()) {
+        g_origSerializeExclCharaIds(jsonObj, tmpNameBuf, vecPtr);
+        return;
+    }
+
+    const GhostVecHdr* origHdr = reinterpret_cast<const GhostVecHdr*>(vecPtr);
+    size_t origCount = 0;
+    if (origHdr->begin && origHdr->end && origHdr->end > origHdr->begin) {
+        uintptr_t byteLen = reinterpret_cast<uintptr_t>(origHdr->end) - reinterpret_cast<uintptr_t>(origHdr->begin);
+        if ((byteLen % sizeof(GhostExclJsonVal)) == 0 && (byteLen / sizeof(GhostExclJsonVal)) <= 64 &&
+            IsReadableRange(origHdr->begin, static_cast<size_t>(byteLen))) {
+            origCount = static_cast<size_t>(byteLen / sizeof(GhostExclJsonVal));
+        }
+    }
+
+    std::vector<GhostExclJsonVal> merged;
+    merged.reserve(origCount + extra.size());
+    std::unordered_set<uint32_t> seen;
+    for (size_t i = 0; i < origCount; ++i) {
+        GhostExclJsonVal v = origHdr->begin[i];
+        merged.push_back(v);
+        if (v.type == 6 && v.val <= 0xFFFFFFFFull) {
+            seen.insert(static_cast<uint32_t>(v.val));
+        }
+    }
+    for (uint32_t cid : extra) {
+        if (cid == 0 || cid == kGhostEmptyHash || seen.count(cid) != 0) continue;
+        if (merged.size() >= 64) break;
+        GhostExclJsonVal v{};
+        v.type = 6;
+        v.pad = 0;
+        v.val = static_cast<uint64_t>(cid);
+        merged.push_back(v);
+        seen.insert(cid);
+    }
+
+    GhostVecHdr tmpHdr{};
+    if (!merged.empty()) {
+        tmpHdr.begin = merged.data();
+        tmpHdr.end = merged.data() + merged.size();
+        tmpHdr.cap = tmpHdr.end;
+    }
+    g_origSerializeExclCharaIds(jsonObj, tmpNameBuf, &tmpHdr);
+}
+
+double __fastcall HookedSetJsonInt64Field(void* jsonObj, void* tmpNameBuf, const char* key, const int64_t* valPtr) {
+    if (!g_origSetJsonInt64Field) return 0.0;
+    if (valPtr && __builtin_return_address(0) == g_questRankCallsiteRetAddr) {
+        int64_t origRank = *valPtr;
+        g_ghostLastOrigQuestRank.store(origRank, std::memory_order_release);
+        uint32_t overrideRank = g_ghostQuestRankOverride.load(std::memory_order_acquire);
+        if (g_ghostFilterEnabled.load(std::memory_order_acquire) && overrideRank > 0) {
+            int64_t forced = static_cast<int64_t>(overrideRank);
+            g_ghostLastSentQuestRank.store(forced, std::memory_order_release);
+            return g_origSetJsonInt64Field(jsonObj, tmpNameBuf, key, &forced);
+        }
+        g_ghostLastSentQuestRank.store(origRank, std::memory_order_release);
+    }
+    return g_origSetJsonInt64Field(jsonObj, tmpNameBuf, key, valPtr);
+}
+
+bool TryInstallGhostHooks() {
+    if (g_hasGhostHook.load(std::memory_order_acquire) &&
+        g_hasGhostServerExclHook.load(std::memory_order_acquire) &&
+        g_hasGhostQuestRankHook.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    if (!base) return false;
+    const IMAGE_SECTION_HEADER* textSec = FindPESection(base, ".text");
+    const IMAGE_SECTION_HEADER* rdataSec = FindPESection(base, ".rdata");
+    if (!textSec || !rdataSec) return false;
+    const uint8_t* textPtr = reinterpret_cast<const uint8_t*>(base + textSec->VirtualAddress);
+    size_t textSize = textSec->Misc.VirtualSize;
+    const uint8_t* rdataPtr = reinterpret_cast<const uint8_t*>(base + rdataSec->VirtualAddress);
+    size_t rdataSize = rdataSec->Misc.VirtualSize;
+
+    // 1. g_ppSigilMgr from sub_1407b0b70 (unique 1-match AOB)
+    if (!g_ppSigilMgr) {
+        static const uint8_t kSigilMgrBytes[] = {
+            0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00,
+            0x4C, 0x8D, 0x7D, 0xC0,
+            0x4C, 0x8D, 0xAE, 0xB8, 0x32, 0x00, 0x00,
+            0x49, 0xC7, 0xC6, 0xF3, 0xFF, 0xFF, 0xFF,
+            0xC5, 0xF8, 0x28, 0x35, 0x00, 0x00, 0x00, 0x00
+        };
+        static const char kSigilMgrMask[] = "xxx????xxxxxxxxxxxxxxxxxxxxxx????";
+        static_assert(sizeof(kSigilMgrBytes) == sizeof(kSigilMgrMask) - 1, "kSigilMgr mask mismatch");
+        if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kSigilMgrBytes, kSigilMgrMask, sizeof(kSigilMgrBytes))) {
+            uintptr_t addr = ResolveRip(m, 3, 7, textPtr, textSize);
+            if (addr) {
+                g_ppSigilMgr = reinterpret_cast<uintptr_t*>(addr);
+            }
+        }
+    }
+
+    // 2. ApplyGhostBufferedListEmpty::slot9 (pure vtable hook!)
+    if (!g_hasGhostHook.load(std::memory_order_acquire)) {
+        static const uint8_t kApplyGhostBytes[] = {
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+            0x48, 0x83, 0xEC, 0x68,
+            0xC5, 0x79, 0x7F, 0x4C, 0x24, 0x50,
+            0xC5, 0x79, 0x7F, 0x44, 0x24, 0x40,
+            0xC5, 0xF9, 0x7F, 0x7C, 0x24, 0x30,
+            0xC5, 0xF9, 0x7F, 0x74, 0x24, 0x20,
+            0x48, 0x8B, 0x1D, 0x00, 0x00, 0x00, 0x00,
+            0x83, 0x79, 0x38, 0x01,
+            0x0F, 0x85, 0xCF, 0x00, 0x00, 0x00,
+            0x48, 0x8B, 0x35, 0x00, 0x00, 0x00, 0x00
+        };
+        static const char kApplyGhostMask[] =
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxxxxx????";
+        static_assert(sizeof(kApplyGhostBytes) == sizeof(kApplyGhostMask) - 1, "kApplyGhost mask mismatch");
+        if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kApplyGhostBytes, kApplyGhostMask, sizeof(kApplyGhostBytes))) {
+            uintptr_t fnAddr = reinterpret_cast<uintptr_t>(m);
+            uintptr_t gmAddr = ResolveRip(m + 40, 3, 7, textPtr, textSize);
+            uintptr_t mcAddr = ResolveRip(m + 57, 3, 7, textPtr, textSize);
+            if (gmAddr && mcAddr) {
+                g_ppGhostMgr = reinterpret_cast<uintptr_t*>(gmAddr);
+                g_ppMultiContainer = reinterpret_cast<uintptr_t*>(mcAddr);
+                // Locate unique pointer in .rdata
+                void** foundSlot = nullptr;
+                int hits = 0;
+                for (size_t off = 0; off + sizeof(uintptr_t) <= rdataSize; off += sizeof(uintptr_t)) {
+                    uintptr_t v = 0;
+                    std::memcpy(&v, rdataPtr + off, sizeof(uintptr_t));
+                    if (v == fnAddr) {
+                        foundSlot = reinterpret_cast<void**>(const_cast<uint8_t*>(rdataPtr + off));
+                        ++hits;
+                    }
+                }
+                if (hits == 1 && foundSlot) {
+                    void* orig = nullptr;
+                    if (PatchIATSlot(foundSlot, reinterpret_cast<void*>(&HookedApplyGhostBuffered), &orig)) {
+                        g_vtableApplyGhostSlot = foundSlot;
+                        g_origApplyGhostBuffered = reinterpret_cast<FnApplyGhostBuffered>(orig);
+                        g_hasGhostHook.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Server-side exclusion_chara_ids serializer (sub_14049c890) via unique callsite AOB + 16B trampoline
+    if (!g_hasGhostServerExclHook.load(std::memory_order_acquire)) {
+        static const uint8_t kExclCallBytes[] = {
+            0x48, 0x8D, 0x8D, 0x20, 0x01, 0x00, 0x00,
+            0x48, 0x8D, 0x95, 0x80, 0x07, 0x00, 0x00,
+            0x4C, 0x8D, 0x85, 0x30, 0x06, 0x00, 0x00,
+            0xE8, 0x00, 0x00, 0x00, 0x00
+        };
+        static const char kExclCallMask[] = "xxxxxxxxxxxxxxxxxxxxxx????";
+        static_assert(sizeof(kExclCallBytes) == sizeof(kExclCallMask) - 1, "kExclCall mask mismatch");
+        if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kExclCallBytes, kExclCallMask, sizeof(kExclCallBytes))) {
+            uintptr_t targetVa = ResolveRip(m + 21, 1, 5, textPtr, textSize);
+            static const uint8_t kExpectedPrologue[16] = {
+                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
+                0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x68
+            };
+            if (targetVa && IsReadableRange(reinterpret_cast<const void*>(targetVa), 16) &&
+                std::memcmp(reinterpret_cast<const void*>(targetVa), kExpectedPrologue, 16) == 0) {
+                uint8_t* tramp = reinterpret_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+                if (tramp) {
+                    std::memcpy(tramp, kExpectedPrologue, 16);
+                    tramp[16] = 0xFF;
+                    tramp[17] = 0x25;
+                    std::memset(tramp + 18, 0, 4);
+                    uint64_t backAddr = static_cast<uint64_t>(targetVa + 16);
+                    std::memcpy(tramp + 22, &backAddr, 8);
+                    FlushInstructionCache(GetCurrentProcess(), tramp, 30);
+
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(reinterpret_cast<void*>(targetVa), 16, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                        std::memcpy(g_exclCharaOrigBytes, reinterpret_cast<const void*>(targetVa), 16);
+                        uint8_t patch[16];
+                        patch[0] = 0xFF;
+                        patch[1] = 0x25;
+                        std::memset(patch + 2, 0, 4);
+                        uint64_t hookAddr = reinterpret_cast<uint64_t>(&HookedSerializeExclCharaIds);
+                        std::memcpy(patch + 6, &hookAddr, 8);
+                        patch[14] = 0x90;
+                        patch[15] = 0x90;
+                        std::memcpy(reinterpret_cast<void*>(targetVa), patch, 16);
+                        DWORD tmpProt = 0;
+                        VirtualProtect(reinterpret_cast<void*>(targetVa), 16, oldProt, &tmpProt);
+                        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(targetVa), 16);
+
+                        g_exclCharaFnAddr = reinterpret_cast<uint8_t*>(targetVa);
+                        g_exclCharaTrampoline = tramp;
+                        g_origSerializeExclCharaIds = reinterpret_cast<FnSerializeExclCharaIds>(tramp);
+                        g_hasGhostServerExclHook.store(true, std::memory_order_release);
+                    } else {
+                        VirtualFree(tramp, 0, MEM_RELEASE);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Server-side supporter/get_matching_list quest_rank override (sub_1403d44f0) via unique callsite AOB + 16B trampoline
+    if (!g_hasGhostQuestRankHook.load(std::memory_order_acquire)) {
+        static const uint8_t kQuestRankCallBytes[] = {
+            0x48, 0x63, 0xC6,
+            0x48, 0x89, 0x85, 0x30, 0x06, 0x00, 0x00,
+            0x4C, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00,
+            0x48, 0x8D, 0x8D, 0x20, 0x01, 0x00, 0x00,
+            0x48, 0x8D, 0x95, 0x80, 0x07, 0x00, 0x00,
+            0x4C, 0x8D, 0x8D, 0x30, 0x06, 0x00, 0x00,
+            0xE8, 0x00, 0x00, 0x00, 0x00
+        };
+        static const char kQuestRankCallMask[] = "xxxxxxxxxxxxx????xxxxxxxxxxxxxxxxxxxxxx????";
+        static_assert(sizeof(kQuestRankCallBytes) == sizeof(kQuestRankCallMask) - 1, "kQuestRankCall mask mismatch");
+        if (const uint8_t* m = FindUniquePattern(textPtr, textSize, kQuestRankCallBytes, kQuestRankCallMask, sizeof(kQuestRankCallBytes))) {
+            uintptr_t targetVa = ResolveRip(m + 38, 1, 5, textPtr, textSize);
+            static const uint8_t kExpectedPrologue[16] = {
+                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
+                0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x48
+            };
+            if (targetVa && IsReadableRange(reinterpret_cast<const void*>(targetVa), 16) &&
+                std::memcmp(reinterpret_cast<const void*>(targetVa), kExpectedPrologue, 16) == 0) {
+                uint8_t* tramp = reinterpret_cast<uint8_t*>(
+                    VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+                if (tramp) {
+                    std::memcpy(tramp, kExpectedPrologue, 16);
+                    tramp[16] = 0xFF;
+                    tramp[17] = 0x25;
+                    std::memset(tramp + 18, 0, 4);
+                    uint64_t backAddr = static_cast<uint64_t>(targetVa + 16);
+                    std::memcpy(tramp + 22, &backAddr, 8);
+                    FlushInstructionCache(GetCurrentProcess(), tramp, 30);
+
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(reinterpret_cast<void*>(targetVa), 16, PAGE_EXECUTE_READWRITE, &oldProt)) {
+                        std::memcpy(g_setJsonIntOrigBytes, reinterpret_cast<const void*>(targetVa), 16);
+                        uint8_t patch[16];
+                        patch[0] = 0xFF;
+                        patch[1] = 0x25;
+                        std::memset(patch + 2, 0, 4);
+                        uint64_t hookAddr = reinterpret_cast<uint64_t>(&HookedSetJsonInt64Field);
+                        std::memcpy(patch + 6, &hookAddr, 8);
+                        patch[14] = 0x90;
+                        patch[15] = 0x90;
+                        std::memcpy(reinterpret_cast<void*>(targetVa), patch, 16);
+                        DWORD tmpProt = 0;
+                        VirtualProtect(reinterpret_cast<void*>(targetVa), 16, oldProt, &tmpProt);
+                        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(targetVa), 16);
+
+                        g_questRankCallsiteRetAddr = const_cast<uint8_t*>(m + sizeof(kQuestRankCallBytes));
+                        g_setJsonIntFnAddr = reinterpret_cast<uint8_t*>(targetVa);
+                        g_setJsonIntTrampoline = tramp;
+                        g_origSetJsonInt64Field = reinterpret_cast<FnSetJsonInt64Field>(tramp);
+                        g_hasGhostQuestRankHook.store(true, std::memory_order_release);
+                    } else {
+                        VirtualFree(tramp, 0, MEM_RELEASE);
+                    }
+                }
+            }
+        }
+    }
+
+    return g_hasGhostHook.load(std::memory_order_acquire);
+}
+
+void RemoveGhostHooks() {
+    if (g_hasGhostHook.load(std::memory_order_acquire)) {
+        RestoreIATSlot(g_vtableApplyGhostSlot,
+                       reinterpret_cast<void*>(&HookedApplyGhostBuffered),
+                       reinterpret_cast<void*>(g_origApplyGhostBuffered));
+        g_hasGhostHook.store(false, std::memory_order_release);
+    }
+    if (g_hasGhostQuestRankHook.load(std::memory_order_acquire) && g_setJsonIntFnAddr) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(g_setJsonIntFnAddr, 16, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            std::memcpy(g_setJsonIntFnAddr, g_setJsonIntOrigBytes, 16);
+            DWORD tmpProt = 0;
+            VirtualProtect(g_setJsonIntFnAddr, 16, oldProt, &tmpProt);
+            FlushInstructionCache(GetCurrentProcess(), g_setJsonIntFnAddr, 16);
+        }
+        g_setJsonIntFnAddr = nullptr;
+        g_origSetJsonInt64Field = nullptr;
+        g_questRankCallsiteRetAddr = nullptr;
+        g_hasGhostQuestRankHook.store(false, std::memory_order_release);
+        if (g_setJsonIntTrampoline) {
+            VirtualFree(g_setJsonIntTrampoline, 0, MEM_RELEASE);
+            g_setJsonIntTrampoline = nullptr;
+        }
+    }
+    if (g_hasGhostServerExclHook.load(std::memory_order_acquire) && g_exclCharaFnAddr) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(g_exclCharaFnAddr, 16, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            std::memcpy(g_exclCharaFnAddr, g_exclCharaOrigBytes, 16);
+            DWORD tmpProt = 0;
+            VirtualProtect(g_exclCharaFnAddr, 16, oldProt, &tmpProt);
+            FlushInstructionCache(GetCurrentProcess(), g_exclCharaFnAddr, 16);
+        }
+        g_hasGhostServerExclHook.store(false, std::memory_order_release);
+        g_exclCharaFnAddr = nullptr;
+        g_origSerializeExclCharaIds = nullptr;
+        // Intentionally avoid freeing trampoline immediately in case a thread is exiting it.
+        g_exclCharaTrampoline = nullptr;
+    }
+}
+
+bool ParseHexU32Str(const std::string& s, uint32_t& out) {
+    const char* p = s.c_str();
+    while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    if (!*p) return false;
+    char* end = nullptr;
+    unsigned long v = std::strtoul(p, &end, 16);
+    if (end == p) return false;
+    while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (*end != '\0') return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool ExtractJsonStringArray(const std::string& body, const char* key, std::vector<std::string>& out) {
+    out.clear();
+    std::string pat = std::string("\"") + key + "\"";
+    size_t k = body.find(pat);
+    if (k == std::string::npos) return false;
+    size_t colon = body.find(':', k + pat.size());
+    if (colon == std::string::npos) return false;
+    size_t lb = body.find('[', colon + 1);
+    if (lb == std::string::npos) return false;
+    size_t pos = lb + 1;
+    while (pos < body.size()) {
+        while (pos < body.size() && (std::isspace(static_cast<unsigned char>(body[pos])) || body[pos] == ',')) ++pos;
+        if (pos >= body.size() || body[pos] == ']') break;
+        if (body[pos] != '"') return false;
+        ++pos;
+        std::string item;
+        while (pos < body.size() && body[pos] != '"') {
+            if (body[pos] == '\\' && pos + 1 < body.size()) {
+                item.push_back(body[pos + 1]);
+                pos += 2;
+            } else {
+                item.push_back(body[pos++]);
+            }
+        }
+        if (pos >= body.size() || body[pos] != '"') return false;
+        ++pos;
+        out.push_back(item);
+    }
+    return true;
+}
+
+bool DecodeBase64(const std::string& in, std::vector<uint8_t>& out) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    out.clear();
+    out.reserve((in.size() * 3) / 4);
+    uint32_t acc = 0;
+    int bits = -8;
+    for (unsigned char c : in) {
+        if (std::isspace(c)) continue;
+        int8_t v = kDec[c];
+        if (v == -2) break;
+        if (v < 0) return false;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 0) {
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+            bits -= 8;
+        }
+    }
+    return true;
+}
+
+std::string BuildGhostStatusJson() {
+    std::string out;
+    out.reserve(2048);
+    char hx[12];
+    EnterCriticalSection(&g_ghostLock);
+    out.append("{\"ok\":true,\"build\":\"");
+    out.append(kBridgeBuild);
+    out.append("\",\"hooked\":");
+    out.append(g_hasGhostHook.load(std::memory_order_acquire) ? "true" : "false");
+    out.append(",\"server_excl_hooked\":");
+    out.append(g_hasGhostServerExclHook.load(std::memory_order_acquire) ? "true" : "false");
+    out.append(",\"quest_rank_hooked\":");
+    out.append(g_hasGhostQuestRankHook.load(std::memory_order_acquire) ? "true" : "false");
+    out.append(",\"sigil_mgr_ready\":");
+    out.append(g_ppSigilMgr != nullptr ? "true" : "false");
+    out.append(",\"enabled\":");
+    out.append(g_ghostFilterEnabled.load(std::memory_order_acquire) ? "true" : "false");
+
+    out.append(",\"exclude_charas\":[");
+    for (size_t i = 0; i < g_ghostExcludeCharasVec.size(); ++i) {
+        if (i) out.push_back(',');
+        FormatHexU32(hx, g_ghostExcludeCharasVec[i]);
+        AppendJsonString(out, hx);
+    }
+    out.append("],\"exclude_traits\":[");
+    bool first = true;
+    for (uint32_t h : g_ghostExcludeTraits) {
+        if (!first) out.push_back(',');
+        first = false;
+        FormatHexU32(hx, h);
+        AppendJsonString(out, hx);
+    }
+    out.append("],\"exclude_sigils\":[");
+    first = true;
+    for (uint32_t h : g_ghostExcludeSigils) {
+        if (!first) out.push_back(',');
+        first = false;
+        FormatHexU32(hx, h);
+        AppendJsonString(out, hx);
+    }
+    char numBuf[320];
+    std::snprintf(numBuf, sizeof(numBuf),
+                  "],\"min_mastery_level\":%u,\"min_power\":%u,\"quest_rank_override\":%u,\"last_orig_quest_rank\":%lld,\"last_sent_quest_rank\":%lld,\"custom_count\":%zu,\"stats\":{\"total_seen\":%llu,\"total_kept\":%llu,\"total_filtered\":%llu},\"last_candidates\":[",
+                  static_cast<unsigned int>(g_ghostMinMasteryLevel.load(std::memory_order_acquire)),
+                  static_cast<unsigned int>(g_ghostMinPower.load(std::memory_order_acquire)),
+                  static_cast<unsigned int>(g_ghostQuestRankOverride.load(std::memory_order_acquire)),
+                  static_cast<long long>(g_ghostLastOrigQuestRank.load(std::memory_order_acquire)),
+                  static_cast<long long>(g_ghostLastSentQuestRank.load(std::memory_order_acquire)),
+                  g_ghostCustomBuilds.size(),
+                  static_cast<unsigned long long>(g_ghostTotalSeen),
+                  static_cast<unsigned long long>(g_ghostTotalKept),
+                  static_cast<unsigned long long>(g_ghostTotalFiltered));
+    out.append(numBuf);
+    for (size_t i = 0; i < g_lastGhostCandidates.size(); ++i) {
+        if (i) out.push_back(',');
+        const GhostCandidateSnap& c = g_lastGhostCandidates[i];
+        out.append("{\"chara_id\":");
+        FormatHexU32(hx, c.charaId);
+        AppendJsonString(out, hx);
+        out.append(",\"power\":");
+        out.append(std::to_string(c.power));
+        out.append(",\"master_exp\":");
+        out.append(std::to_string(c.masterExp));
+        out.append(",\"mastery_level\":");
+        out.append(std::to_string(c.masteryLevel));
+        out.append(",\"player_name\":");
+        AppendJsonString(out, c.playerName.c_str());
+        out.append(",\"kept\":");
+        out.append(c.kept ? "true" : "false");
+        out.append(",\"reason\":");
+        AppendJsonString(out, c.reason.c_str());
+        out.append(",\"sigils\":[");
+        bool firstSig = true;
+        for (size_t s = 0; s < kGhostSigilSlots; ++s) {
+            const GhostSigilSlotSnap& sl = c.sigils[s];
+            if ((sl.sigilHash == 0 || sl.sigilHash == kGhostEmptyHash) &&
+                (sl.secondaryTraitHash == 0 || sl.secondaryTraitHash == kGhostEmptyHash)) {
+                continue;
+            }
+            if (!firstSig) out.push_back(',');
+            firstSig = false;
+            out.append("{\"slot\":");
+            out.append(std::to_string(s));
+            out.append(",\"sigil\":");
+            FormatHexU32(hx, sl.sigilHash);
+            AppendJsonString(out, hx);
+            out.append(",\"primary_trait\":");
+            FormatHexU32(hx, sl.primaryTraitHash);
+            AppendJsonString(out, hx);
+            out.append(",\"secondary_trait\":");
+            FormatHexU32(hx, sl.secondaryTraitHash);
+            AppendJsonString(out, hx);
+            out.append(",\"level\":");
+            out.append(std::to_string(sl.level));
+            out.push_back('}');
+        }
+        out.append("]}");
+    }
+    out.append("]}");
+    LeaveCriticalSection(&g_ghostLock);
+    return out;
+}
+
 void RemoveIATHook() {
+    RemoveGhostHooks();
     RestoreSavedKey17();
     if (g_hasHook.load(std::memory_order_acquire)) {
         RestoreIATSlot(g_iatRunCallbacks, reinterpret_cast<void*>(&HookedRunCallbacks), reinterpret_cast<void*>(g_origRunCallbacks));
@@ -5185,7 +6085,7 @@ void HandleClient(SOCKET client) {
     size_t headerEnd = std::string::npos;
     size_t contentLen = 0;
 
-    while (req.size() < 8192) {
+    while (req.size() < 73728) {
         int n = recv(client, buf, sizeof(buf), 0);
         if (n <= 0) break;
         req.append(buf, static_cast<size_t>(n));
@@ -5199,7 +6099,7 @@ void HandleClient(SOCKET client) {
                 size_t clPos = hdrLower.find("content-length:");
                 if (clPos != std::string::npos) {
                     contentLen = static_cast<size_t>(std::strtoul(hdrLower.c_str() + clPos + 15, nullptr, 10));
-                    if (contentLen > 4096) contentLen = 4096;
+                    if (contentLen > 65536) contentLen = 65536;
                 }
             }
         }
@@ -5575,6 +6475,114 @@ void HandleClient(SOCKET client) {
         return;
     }
 
+    if (reqLine.rfind("GET /ghost", 0) == 0) {
+        if (!g_hasGhostHook.load(std::memory_order_acquire) ||
+            !g_hasGhostServerExclHook.load(std::memory_order_acquire) ||
+            !g_hasGhostQuestRankHook.load(std::memory_order_acquire)) {
+            TryInstallGhostHooks();
+        }
+        SendHTTP(client, 200, "OK", BuildGhostStatusJson());
+        return;
+    }
+
+    if (reqLine.rfind("POST /ghost/config", 0) == 0) {
+        if (!g_hasGhostHook.load(std::memory_order_acquire) ||
+            !g_hasGhostServerExclHook.load(std::memory_order_acquire) ||
+            !g_hasGhostQuestRankHook.load(std::memory_order_acquire)) {
+            TryInstallGhostHooks();
+        }
+        std::string body = (req.size() >= headerEnd + 4) ? req.substr(headerEnd + 4, contentLen) : "";
+        bool enabled = ExtractJsonBoolField(body, "enabled");
+
+        std::vector<std::string> charaStrs, traitStrs, sigilStrs;
+        bool hasCharas = ExtractJsonStringArray(body, "exclude_charas", charaStrs);
+        bool hasTraits = ExtractJsonStringArray(body, "exclude_traits", traitStrs);
+        bool hasSigils = ExtractJsonStringArray(body, "exclude_sigils", sigilStrs);
+        uint32_t minMastery = 0;
+        bool hasMinMastery = ExtractJsonUIntField(body, "min_mastery_level", minMastery);
+        if (minMastery > kGhostMaxMasteryLevel) minMastery = kGhostMaxMasteryLevel;
+        uint32_t minPower = 0;
+        bool hasMinPower = ExtractJsonUIntField(body, "min_power", minPower);
+        if (minPower > kGhostMaxMinPower) minPower = kGhostMaxMinPower;
+        uint32_t qRankOverride = 0;
+        bool hasQRankOverride = ExtractJsonUIntField(body, "quest_rank_override", qRankOverride);
+        if (qRankOverride > 15u) qRankOverride = 15u;
+
+        EnterCriticalSection(&g_ghostLock);
+        g_ghostFilterEnabled.store(enabled, std::memory_order_release);
+        if (hasCharas) {
+            g_ghostExcludeCharas.clear();
+            g_ghostExcludeCharasVec.clear();
+            for (const std::string& s : charaStrs) {
+                uint32_t h = 0;
+                if (ParseHexU32Str(s, h) && h != 0 && h != kGhostEmptyHash && g_ghostExcludeCharas.insert(h).second) {
+                    g_ghostExcludeCharasVec.push_back(h);
+                }
+            }
+        }
+        if (hasTraits) {
+            g_ghostExcludeTraits.clear();
+            for (const std::string& s : traitStrs) {
+                uint32_t h = 0;
+                if (ParseHexU32Str(s, h) && h != 0 && h != kGhostEmptyHash) {
+                    g_ghostExcludeTraits.insert(h);
+                }
+            }
+        }
+        if (hasSigils) {
+            g_ghostExcludeSigils.clear();
+            for (const std::string& s : sigilStrs) {
+                uint32_t h = 0;
+                if (ParseHexU32Str(s, h) && h != 0 && h != kGhostEmptyHash) {
+                    g_ghostExcludeSigils.insert(h);
+                }
+            }
+        }
+        if (hasMinMastery) {
+            g_ghostMinMasteryLevel.store(minMastery, std::memory_order_release);
+        }
+        if (hasMinPower) {
+            g_ghostMinPower.store(minPower, std::memory_order_release);
+        }
+        if (hasQRankOverride) {
+            g_ghostQuestRankOverride.store(qRankOverride, std::memory_order_release);
+        }
+        LeaveCriticalSection(&g_ghostLock);
+        SendHTTP(client, 200, "OK", BuildGhostStatusJson());
+        return;
+    }
+
+    if (reqLine.rfind("POST /ghost/custom", 0) == 0) {
+        if (!g_hasGhostHook.load(std::memory_order_acquire)) {
+            TryInstallGhostHooks();
+        }
+        std::string body = (req.size() >= headerEnd + 4) ? req.substr(headerEnd + 4, contentLen) : "";
+        std::vector<std::string> b64List;
+        if (!ExtractJsonStringArray(body, "builds", b64List)) {
+            SendHTTP(client, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_builds\"}");
+            return;
+        }
+        if (b64List.size() > 3) {
+            SendHTTP(client, 400, "Bad Request", "{\"ok\":false,\"error\":\"too_many_builds\"}");
+            return;
+        }
+        std::vector<std::vector<uint8_t>> decoded;
+        decoded.reserve(b64List.size());
+        for (const std::string& b64 : b64List) {
+            std::vector<uint8_t> raw;
+            if (!DecodeBase64(b64, raw) || raw.size() != kGhostEntrySize) {
+                SendHTTP(client, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_build_size\"}");
+                return;
+            }
+            decoded.push_back(std::move(raw));
+        }
+        EnterCriticalSection(&g_ghostLock);
+        g_ghostCustomBuilds.swap(decoded);
+        LeaveCriticalSection(&g_ghostLock);
+        SendHTTP(client, 200, "OK", BuildGhostStatusJson());
+        return;
+    }
+
     if (reqLine.rfind("POST /join", 0) == 0) {
         if (!g_hasHook.load(std::memory_order_acquire)) {
             TryInstallIATHook();
@@ -5703,7 +6711,8 @@ DWORD WINAPI WorkerThreadProc(LPVOID) {
         ResolvePlayerNameTargets();
         bool questJoinOK = TryInstallQuestJoinHook();
         bool qmHooksOK = TryInstallQuestMatchHooks();
-        if (steamOK && questJoinOK && qmHooksOK) {
+        bool ghostHooksOK = TryInstallGhostHooks();
+        if (steamOK && questJoinOK && qmHooksOK && ghostHooksOK) {
             break;
         }
         Sleep(200);
@@ -5816,6 +6825,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
         g_probeLockInit = true;
         InitializeCriticalSection(&g_peerMetaLock);
         g_peerMetaLockInit = true;
+        InitializeCriticalSection(&g_ghostLock);
+        g_ghostLockInit = true;
         g_doneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         g_pinEnterEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         g_pinDoneEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -5848,6 +6859,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
             if (g_doneEvent) {
                 CloseHandle(g_doneEvent);
                 g_doneEvent = nullptr;
+            }
+            if (g_ghostLockInit) {
+                DeleteCriticalSection(&g_ghostLock);
+                g_ghostLockInit = false;
             }
             if (g_peerMetaLockInit) {
                 DeleteCriticalSection(&g_peerMetaLock);
